@@ -1,12 +1,14 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import type { BrowseDirectoryResponse, DirectoryEntry, TargetRecord } from '../../shared/types.js';
-import { shellSingleQuote } from './validation.js';
-
-const execFileAsync = promisify(execFile);
+import {
+  isWindowsHost,
+  runInWsl,
+  runSshCommand,
+  expandTildeBashExpr,
+  getConfiguredWslDistro,
+} from './wslBridge.js';
 
 function expandHomeLocal(input: string): string {
   const home = os.homedir();
@@ -26,7 +28,6 @@ async function resolveExistingLocalDir(rawPath: string): Promise<{ dir: string; 
     if (st.isDirectory()) return { dir: expanded, notice: null };
     return { dir: path.dirname(expanded), notice: null };
   } catch {
-    // Walk upward to the nearest existing directory so users can browse from there
     let candidate = path.dirname(expanded);
     for (let i = 0; i < 8; i++) {
       try {
@@ -55,10 +56,130 @@ async function resolveExistingLocalDir(rawPath: string): Promise<{ dir: string; 
   }
 }
 
+function buildDirectoryListingScript(requestedPath: string | undefined): string {
+  const resolveExpr = `TARGET=${expandTildeBashExpr(requestedPath || '~')}`;
+  return [
+    resolveExpr,
+    'ORIG="$TARGET"',
+    'NOTICE=""',
+    'if [ -f "$TARGET" ]; then TARGET="$(dirname "$TARGET")"; fi',
+    'if [ ! -d "$TARGET" ]; then',
+    '  P="$(dirname "$TARGET")"',
+    '  while [ ! -d "$P" ] && [ "$P" != "/" ] && [ "$P" != "." ]; do P="$(dirname "$P")"; done',
+    '  if [ -d "$P" ]; then',
+    '    NOTICE="Path $ORIG not found — showing $P"',
+    '    TARGET="$P"',
+    '  else',
+    '    NOTICE="Path $ORIG not found — showing $HOME"',
+    '    TARGET="$HOME"',
+    '  fi',
+    'fi',
+    'cd "$TARGET" 2>/dev/null || exit 2',
+    'echo "===HOME==="; echo "$HOME"',
+    'echo "===PWD==="; pwd',
+    'echo "===NOTICE==="; echo "$NOTICE"',
+    'echo "===LS==="; ls -la 2>/dev/null || ls -l',
+  ].join('\n');
+}
+
+function parseLsLaLine(line: string, dir: string): DirectoryEntry | null {
+  const match = line.match(
+    /^([dlcbps-][rwxstST-]{9})\S*\s+\d+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+\S+\s+(.+)$/
+  );
+  if (!match) return null;
+
+  const perms = match[1];
+  const size = Number(match[2]);
+  let rawName = match[3].trim();
+
+  if (rawName === '.' || rawName === '..') return null;
+
+  let type: DirectoryEntry['type'] = 'file';
+  if (perms.startsWith('d')) type = 'dir';
+  else if (perms.startsWith('l')) {
+    type = 'symlink';
+    const arrowIdx = rawName.indexOf(' -> ');
+    if (arrowIdx > 0) rawName = rawName.slice(0, arrowIdx);
+  }
+
+  const executable = type !== 'dir' && (perms[3] === 'x' || perms[6] === 'x' || perms[9] === 'x');
+  const fullPath = dir === '/' ? `/${rawName}` : `${dir}/${rawName}`;
+
+  return {
+    name: rawName,
+    path: fullPath,
+    type,
+    sizeBytes: type === 'dir' ? null : Number.isFinite(size) ? size : null,
+    executable,
+  };
+}
+
+function parseListingOutput(
+  stdout: string,
+  scope: 'local' | 'remote',
+  hostLabel: string,
+  mode: 'dir' | 'file' | 'any'
+): BrowseDirectoryResponse {
+  const pickSection = (marker: string, nextMarker?: string): string => {
+    const start = stdout.indexOf(marker);
+    if (start < 0) return '';
+    const after = start + marker.length;
+    const end = nextMarker ? stdout.indexOf(nextMarker, after) : stdout.length;
+    return stdout.slice(after, end >= 0 ? end : stdout.length).trim();
+  };
+
+  const homePath = pickSection('===HOME===', '===PWD===') || (scope === 'remote' ? '/root' : os.homedir());
+  const currentPath = pickSection('===PWD===', '===NOTICE===') || homePath;
+  const noticeRaw = pickSection('===NOTICE===', '===LS===');
+  const lsRaw = pickSection('===LS===');
+
+  const entries: DirectoryEntry[] = [];
+  for (const line of lsRaw.split('\n')) {
+    const entry = parseLsLaLine(line.trim(), currentPath);
+    if (!entry) continue;
+    if (mode === 'dir' && entry.type !== 'dir' && entry.type !== 'symlink') continue;
+    entries.push(entry);
+  }
+
+  entries.sort((a, b) => {
+    const aDir = a.type === 'dir' ? 0 : 1;
+    const bDir = b.type === 'dir' ? 0 : 1;
+    if (aDir !== bDir) return aDir - bDir;
+    return a.name.localeCompare(b.name);
+  });
+
+  const parentPath = currentPath === '/' ? null : path.posix.dirname(currentPath);
+
+  return {
+    scope,
+    hostLabel,
+    currentPath,
+    parentPath,
+    homePath,
+    entries,
+    notice: noticeRaw || null,
+  };
+}
+
 export async function listLocalDirectory(
   requestedPath: string | undefined,
   mode: 'dir' | 'file' | 'any'
 ): Promise<BrowseDirectoryResponse> {
+  // On Windows, browse directly inside the real WSL2 Linux filesystem via wsl.exe
+  if (isWindowsHost()) {
+    const distroLabel = getConfiguredWslDistro() || 'default WSL2';
+    try {
+      const { stdout } = await runInWsl(buildDirectoryListingScript(requestedPath), {
+        timeoutMs: 8000,
+        maxBuffer: 1024 * 1024,
+      });
+      return parseListingOutput(stdout, 'local', `WSL2 (${distroLabel})`, mode);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : 'Unable to invoke wsl.exe';
+      throw new Error(`Unable to browse WSL2 filesystem (${distroLabel}): ${reason.split('\n')[0]}`);
+    }
+  }
+
   const home = os.homedir();
   const { dir, notice } = await resolveExistingLocalDir(requestedPath || '~');
 
@@ -66,7 +187,6 @@ export async function listLocalDirectory(
   const entries: DirectoryEntry[] = [];
 
   for (const d of dirents) {
-    // Skip overly noisy dot-hidden entries only? Keep dotfiles visible so users can inspect hidden tools/envs too
     const full = path.join(dir, d.name);
     let type: DirectoryEntry['type'] = 'file';
     let sizeBytes: number | null = null;
@@ -86,7 +206,6 @@ export async function listLocalDirectory(
         executable = Boolean(st.mode & 0o111);
       }
     } catch {
-      // Broken symlink or unreadable entry
       if (d.isDirectory()) type = 'dir';
       else if (d.isSymbolicLink()) type = 'symlink';
     }
@@ -123,105 +242,17 @@ export async function listLocalDirectory(
   };
 }
 
-function buildSshArgs(
-  target: Pick<TargetRecord, 'sshHost' | 'sshUser' | 'sshPort'>,
-  remoteCmd: string
-): string[] {
-  return [
-    '-o',
-    'BatchMode=yes',
-    '-o',
-    'ConnectTimeout=4',
-    '-o',
-    'StrictHostKeyChecking=accept-new',
-    '-p',
-    String(target.sshPort),
-    '--',
-    `${target.sshUser}@${target.sshHost}`,
-    remoteCmd,
-  ];
-}
-
-function parseLsLaLine(line: string, dir: string): DirectoryEntry | null {
-  // Matches POSIX / BusyBox `ls -la`:
-  // drwxr-xr-x 2 root root 4096 Jan 1 00:00 app
-  // -rwxr-xr-x 1 root root 123456 Jan 1 00:00 vision_app
-  // lrwxrwxrwx 1 root root 10 Jan 1 00:00 link -> target
-  const match = line.match(
-    /^([dlcbps-][rwxstST-]{9})\S*\s+\d+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+\S+\s+(.+)$/
-  );
-  if (!match) return null;
-
-  const perms = match[1];
-  const size = Number(match[2]);
-  let rawName = match[3].trim();
-
-  if (rawName === '.' || rawName === '..') return null;
-
-  let type: DirectoryEntry['type'] = 'file';
-  if (perms.startsWith('d')) type = 'dir';
-  else if (perms.startsWith('l')) {
-    type = 'symlink';
-    const arrowIdx = rawName.indexOf(' -> ');
-    if (arrowIdx > 0) rawName = rawName.slice(0, arrowIdx);
-  }
-
-  const executable = type !== 'dir' && (perms[3] === 'x' || perms[6] === 'x' || perms[9] === 'x');
-  const fullPath = dir === '/' ? `/${rawName}` : `${dir}/${rawName}`;
-
-  return {
-    name: rawName,
-    path: fullPath,
-    type,
-    sizeBytes: type === 'dir' ? null : Number.isFinite(size) ? size : null,
-    executable,
-  };
-}
-
 export async function listRemoteDirectory(
   target: Pick<TargetRecord, 'sshHost' | 'sshUser' | 'sshPort'>,
   requestedPath: string | undefined,
   mode: 'dir' | 'file' | 'any'
 ): Promise<BrowseDirectoryResponse> {
-  const raw = (requestedPath || '').trim();
-  const isTilde = raw === '' || raw === '~';
-  const normalizedInput =
-    raw.startsWith('~/') ? raw.slice(2) : raw;
-
-  // Build POSIX/BusyBox-safe remote command using single-quoted values
-  const resolveExpr = isTilde
-    ? 'TARGET="$HOME"'
-    : raw.startsWith('~/')
-      ? `TARGET="$HOME/"${shellSingleQuote(normalizedInput)}`
-      : `TARGET=${shellSingleQuote(normalizedInput)}`;
-
-  const remoteCmd = [
-    resolveExpr,
-    'ORIG="$TARGET"',
-    'NOTICE=""',
-    'if [ -f "$TARGET" ]; then TARGET="$(dirname "$TARGET")"; fi',
-    'if [ ! -d "$TARGET" ]; then',
-    '  P="$(dirname "$TARGET")"',
-    '  while [ ! -d "$P" ] && [ "$P" != "/" ] && [ "$P" != "." ]; do P="$(dirname "$P")"; done',
-    '  if [ -d "$P" ]; then',
-    '    NOTICE="Path $ORIG not found — showing $P"',
-    '    TARGET="$P"',
-    '  else',
-    '    NOTICE="Path $ORIG not found — showing $HOME"',
-    '    TARGET="$HOME"',
-    '  fi',
-    'fi',
-    'cd "$TARGET" 2>/dev/null || exit 2',
-    'echo "===HOME==="; echo "$HOME"',
-    'echo "===PWD==="; pwd',
-    'echo "===NOTICE==="; echo "$NOTICE"',
-    'echo "===LS==="; ls -la 2>/dev/null || ls -l',
-  ].join('\n');
+  const remoteCmd = buildDirectoryListingScript(requestedPath || '/root');
 
   let stdout: string;
   try {
-    const res = await execFileAsync('ssh', buildSshArgs(target, remoteCmd), {
-      timeout: 8000,
+    const res = await runSshCommand(target, remoteCmd, {
+      timeoutMs: 8000,
       maxBuffer: 1024 * 1024,
     });
     stdout = res.stdout;
@@ -234,43 +265,10 @@ export async function listRemoteDirectory(
     );
   }
 
-  const pickSection = (marker: string, nextMarker?: string): string => {
-    const start = stdout.indexOf(marker);
-    if (start < 0) return '';
-    const after = start + marker.length;
-    const end = nextMarker ? stdout.indexOf(nextMarker, after) : stdout.length;
-    return stdout.slice(after, end >= 0 ? end : stdout.length).trim();
-  };
-
-  const homePath = pickSection('===HOME===', '===PWD===') || '/root';
-  const currentPath = pickSection('===PWD===', '===NOTICE===') || homePath;
-  const noticeRaw = pickSection('===NOTICE===', '===LS===');
-  const lsRaw = pickSection('===LS===');
-
-  const entries: DirectoryEntry[] = [];
-  for (const line of lsRaw.split('\n')) {
-    const entry = parseLsLaLine(line.trim(), currentPath);
-    if (!entry) continue;
-    if (mode === 'dir' && entry.type !== 'dir' && entry.type !== 'symlink') continue;
-    entries.push(entry);
-  }
-
-  entries.sort((a, b) => {
-    const aDir = a.type === 'dir' ? 0 : 1;
-    const bDir = b.type === 'dir' ? 0 : 1;
-    if (aDir !== bDir) return aDir - bDir;
-    return a.name.localeCompare(b.name);
-  });
-
-  const parentPath = currentPath === '/' ? null : path.posix.dirname(currentPath);
-
-  return {
-    scope: 'remote',
-    hostLabel: `${target.sshUser}@${target.sshHost}:${target.sshPort}`,
-    currentPath,
-    parentPath,
-    homePath,
-    entries,
-    notice: noticeRaw || null,
-  };
+  return parseListingOutput(
+    stdout,
+    'remote',
+    `${target.sshUser}@${target.sshHost}:${target.sshPort}`,
+    mode
+  );
 }

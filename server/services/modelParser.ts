@@ -3,6 +3,7 @@ import { promisify } from 'node:util';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isWindowsHost, runInWsl, expandTildeBashExpr } from './wslBridge.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -43,10 +44,60 @@ export async function detectWorkspaceTools(opts?: {
   wslHostToolsPath?: string;
   wslTpuEnvPath?: string;
 }) {
+  const sdkRaw = opts?.wslSdkPath || '~/milkv-duo-sdk';
+  const hostToolsRaw = opts?.wslHostToolsPath || '~/milkv-host-tools';
+  const tpuEnvRaw = opts?.wslTpuEnvPath || '~/tpu_env';
+
+  if (isWindowsHost()) {
+    try {
+      const sdkExpr = expandTildeBashExpr(sdkRaw);
+      const toolsExpr = expandTildeBashExpr(hostToolsRaw);
+      const tpuExpr = expandTildeBashExpr(tpuEnvRaw);
+      const script = [
+        `SDK=${sdkExpr}`,
+        `TOOLS=${toolsExpr}`,
+        `TPU=${tpuExpr}`,
+        'echo "HOME=$HOME"',
+        '[ -d "$SDK" ] && echo "SDK=1" || echo "SDK=0"',
+        '[ -d "$TOOLS" ] && echo "TOOLS=1" || echo "TOOLS=0"',
+        '[ -d "$TPU" ] && echo "TPU=1" || echo "TPU=0"',
+        'MT=""',
+        'for c in "$TPU/bin/model_tool" "$TPU/tpu-mlir/bin/model_tool" "$TPU/tpu-mlir/python/tools/model_tool.py" "$TOOLS/bin/model_tool"; do',
+        '  if [ -f "$c" ]; then MT="$c"; break; fi',
+        'done',
+        'if [ -z "$MT" ]; then MT="$(command -v model_tool 2>/dev/null || true)"; fi',
+        'echo "MT=$MT"',
+      ].join('\n');
+      const { stdout } = await runInWsl(script, { timeoutMs: 7000, maxBuffer: 64 * 1024 });
+      const getVal = (k: string) => {
+        const m = stdout.match(new RegExp(`^${k}=(.*)$`, 'm'));
+        return m ? m[1].trim() : '';
+      };
+      const mt = getVal('MT') || null;
+      return {
+        sdkExists: getVal('SDK') === '1',
+        hostToolsExists: getVal('TOOLS') === '1',
+        tpuEnvExists: getVal('TPU') === '1',
+        homeDir: getVal('HOME') || '~',
+        modelToolAvailable: Boolean(mt),
+        modelToolPath: mt,
+      };
+    } catch {
+      return {
+        sdkExists: false,
+        hostToolsExists: false,
+        tpuEnvExists: false,
+        homeDir: 'WSL2 unavailable',
+        modelToolAvailable: false,
+        modelToolPath: null,
+      };
+    }
+  }
+
   const homeDir = os.homedir();
-  const sdkPath = expandTilde(opts?.wslSdkPath || '~/milkv-duo-sdk');
-  const hostToolsPath = expandTilde(opts?.wslHostToolsPath || '~/milkv-host-tools');
-  const tpuEnvPath = expandTilde(opts?.wslTpuEnvPath || '~/tpu_env');
+  const sdkPath = expandTilde(sdkRaw);
+  const hostToolsPath = expandTilde(hostToolsRaw);
+  const tpuEnvPath = expandTilde(tpuEnvRaw);
 
   const modelToolPath = await findModelTool(tpuEnvPath, hostToolsPath);
 
@@ -97,14 +148,94 @@ export async function parseModelWithWsl(opts: {
   wslTpuEnvPath?: string;
   wslHostToolsPath?: string;
 }): Promise<ParsedModelResult> {
-  const resolvedCvimodel = expandTilde(opts.cvimodelPath);
-  const resolvedMlir = opts.mlirPath ? expandTilde(opts.mlirPath) : '';
-
   const baseName =
     opts.name ||
-    path
-      .basename(resolvedMlir || resolvedCvimodel)
+    path.posix
+      .basename((opts.mlirPath || opts.cvimodelPath).replace(/\\/g, '/'))
       .replace(/\.(cvimodel|mlir)$/i, '');
+
+  // Windows host backend spawns WSL2 to read *_tpu.mlir or invoke model_tool inside tpu_env
+  if (isWindowsHost()) {
+    if (opts.mlirPath) {
+      const mlirExpr = expandTildeBashExpr(opts.mlirPath);
+      const { stdout } = await runInWsl(
+        `F=${mlirExpr}\nif [ ! -f "$F" ]; then echo "__EV_MISSING__" >&2; exit 2; fi\ncat "$F"`,
+        { timeoutMs: 12000, maxBuffer: 16 * 1024 * 1024 }
+      ).catch((err) => {
+        throw new Error(
+          `MLIR file not found or unreadable in WSL2: ${opts.mlirPath} (${err instanceof Error ? err.message.split('\n')[0] : 'error'})`
+        );
+      });
+      const parsed = parseMlirContent(stdout, baseName, opts.mlirPath);
+      if (parsed.operators.length === 0) {
+        throw new Error(`No TPU/TOP operators found inside ${opts.mlirPath}.`);
+      }
+      return parsed;
+    }
+
+    const tpuExpr = expandTildeBashExpr(opts.wslTpuEnvPath || '~/tpu_env');
+    const toolsExpr = expandTildeBashExpr(opts.wslHostToolsPath || '~/milkv-host-tools');
+    const modelExpr = expandTildeBashExpr(opts.cvimodelPath);
+    const script = [
+      `TPU=${tpuExpr}`,
+      `TOOLS=${toolsExpr}`,
+      `MODEL=${modelExpr}`,
+      'if [ ! -f "$MODEL" ]; then echo "Model file not found in WSL2: $MODEL" >&2; exit 2; fi',
+      'MT=""',
+      'for c in "$TPU/bin/model_tool" "$TPU/tpu-mlir/bin/model_tool" "$TPU/tpu-mlir/python/tools/model_tool.py" "$TOOLS/bin/model_tool"; do',
+      '  if [ -f "$c" ]; then MT="$c"; break; fi',
+      'done',
+      'if [ -z "$MT" ]; then MT="$(command -v model_tool 2>/dev/null || true)"; fi',
+      'if [ -z "$MT" ]; then echo "model_tool not found in WSL2 PATH, $TPU, or $TOOLS" >&2; exit 3; fi',
+      'echo "===MT_PATH===$MT"',
+      'case "$MT" in *.py) python3 "$MT" --info "$MODEL" ;; *) "$MT" --info "$MODEL" ;; esac',
+    ].join('\n');
+
+    const { stdout, stderr } = await runInWsl(script, {
+      timeoutMs: 20000,
+      maxBuffer: 4 * 1024 * 1024,
+    }).catch((err) => {
+      throw new Error(
+        err instanceof Error ? err.message.split('\n').slice(0, 3).join(' ') : 'WSL2 model_tool failed'
+      );
+    });
+
+    const mtMatch = stdout.match(/^===MT_PATH===(.*)$/m);
+    const toolPath = mtMatch ? mtMatch[1].trim() : 'model_tool';
+    const toolOutput = stdout.replace(/^===MT_PATH===.*\r?\n?/m, '').trim();
+    if (!toolOutput) {
+      throw new Error(
+        `model_tool returned empty output for ${opts.cvimodelPath}${stderr ? `: ${stderr.trim()}` : ''}`
+      );
+    }
+
+    const operators = parseModelToolInfoOutput(toolOutput);
+    const totalMacs = Number(operators.reduce((sum, op) => sum + op.macs, 0).toFixed(2));
+    const staticMemMb = Number(
+      (
+        extractMemoryMb(toolOutput, /weight(?:_size)?[:\s=]+([0-9.]+)\s*(MB|KB|B)/i) +
+        extractMemoryMb(toolOutput, /neuron(?:_size)?[:\s=]+([0-9.]+)\s*(MB|KB|B)/i)
+      ).toFixed(2) || operators.reduce((sum, op) => sum + op.tensorMemMb, 0).toFixed(2)
+    );
+
+    return {
+      source: 'model_tool',
+      name: `${baseName} (.cvimodel)`,
+      inputShape: toolOutput.match(/shape[:\s]*(\[?[0-9,\sx×]+\]?)/i)?.[1]?.trim() || 'Unknown',
+      dtype: toolOutput.match(/\b(INT8|BF16|FP16|FP32|UINT8)\b/i)?.[1]?.toUpperCase() || 'Unknown',
+      totalMacs,
+      staticMemMb,
+      parsedJson: {
+        tool: `${path.posix.basename(toolPath)} --info (WSL2)`,
+        cvimodelPath: opts.cvimodelPath,
+        rawOutputPreview: toolOutput.slice(0, 4000),
+      },
+      operators,
+    };
+  }
+
+  const resolvedCvimodel = expandTilde(opts.cvimodelPath);
+  const resolvedMlir = opts.mlirPath ? expandTilde(opts.mlirPath) : '';
 
   // 1. Prefer real *_tpu.mlir parsing if an existing MLIR file path is supplied (exact shapes, MACs, tensor memory)
   if (resolvedMlir && fs.existsSync(resolvedMlir)) {

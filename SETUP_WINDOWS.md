@@ -1,36 +1,37 @@
-# Panduan Instalasi Windows (WSL2 + Milk-V Duo S)
+# Panduan Instalasi Windows (App Native di Windows + Bridge WSL2)
 
-Gunakan installer otomatis yang sudah disediakan di root proyek ini untuk memeriksa **WSL2**, dependency sistem (`Node.js`, `npm`, `ssh`, `python3`, `make`, `g++`), folder SDK Milk-V, koneksi **target board**, lalu memasang dan membuild aplikasi secara lengkap.
+Arsitektur aplikasi:
+- **Frontend, Backend Express, dan Database SQLite (`data/edge-vision.db`)** berjalan **native di Windows** (memakai Node.js Windows, mis. `nvm4w`).
+- **WSL2 (`Ubuntu-22.04` / distro pilihan)** hanya di-*spawn* oleh backend Windows saat membutuhkan:
+  - Folder & file di WSL2 (`~/milkv-duo-sdk`, `~/milkv-host-tools`, `~/tpu_env`, **TDL SDK**).
+  - Eksekusi `model_tool --info` atau pembacaan `*_tpu.mlir`.
+  - Koneksi **ED25519 SSH** ke Milk-V Duo S menggunakan `~/.ssh/id_ed25519` di WSL2.
+
+> Node.js **tidak** perlu dipasang di dalam WSL2.
 
 ## Cara Menjalankan
 
-1. **Double-click** `install.bat` (direkomendasikan), **atau** jalankan dari PowerShell:
+1. **Double-click** `install.bat`, atau jalankan di PowerShell:
    ```powershell
    .\install.ps1
    ```
-2. Ikuti langkah interaktif:
-   - **Langkah 1 (WSL2):** Mengecek `wsl.exe` dan memilih distribusi Linux (mis. `Ubuntu`).
-   - **Langkah 2 (Dependency):** Memeriksa `Node.js >= 20`, `npm`, `openssh-client`, `curl`, `git`, `python3`, `make`, `g++` di dalam WSL2 dan menawarkan instalasi otomatis via `apt-get` jika ada yang kurang.
-   - **Langkah 3 (Folder SDK):** Memeriksa `~/milkv-duo-sdk`, `~/milkv-host-tools`, dan `~/tpu_env` (serta `model_tool`). Jika folder tidak ditemukan, Anda bisa memilih:
-     - **`[I]` Input** path folder lain di WSL2.
-     - **`[S]` Skip** untuk melanjutkan instalasi dan mengaturnya nanti di aplikasi (lengkap dengan ikon Browse folder).
-   - **Langkah 4 (Target Board):** Opsional memeriksa koneksi **passwordless ED25519 SSH** ke Milk-V Duo S (default `root@192.168.42.1:22`). Bisa di-skip jika board belum dicolok.
-   - **Langkah 5 (Install & Build):** Membuat file `.env` (tanpa menimpa file yang sudah ada tanpa konfirmasi), menjalankan `npm install`, `npm run lint`, `npm run build`, dan membuat launcher **`start-edge-vision.bat`**.
-   - **Langkah 6 (Selesai):** Menampilkan ringkasan status dan menawarkan menjalankan aplikasi di `http://localhost:3000`.
+2. Tahapan pengecekan otomatis:
+   - **Langkah 1:** Memeriksa `Node.js >= 20` & `npm` di **Windows**.
+   - **Langkah 2:** Memeriksa **WSL2** dan hanya tool Linux yang dibutuhkan bridge (`ssh`, `base64`, `curl`, `python3`).
+   - **Langkah 3:** Memeriksa `~/milkv-duo-sdk`, `~/milkv-host-tools`, `~/tpu_env`, `model_tool`, dan deteksi **TDL SDK** di WSL2. Jika belum ditemukan, bisa **`[I]` Input path lain** atau **`[S]` Skip**.
+   - **Langkah 4:** Opsional menguji koneksi **passwordless ED25519 SSH** ke Milk-V Duo S lewat WSL2 (bisa di-skip).
+   - **Langkah 5:** Menulis `.env` (termasuk `WSL_DISTRO`), menjalankan `npm install`, `npm run lint`, dan `npm run build` **native di Windows**, serta membuat **`start-edge-vision.bat`**.
+   - **Langkah 6:** Ringkasan dan opsi langsung menjalankan server di `http://localhost:3000`.
 
-## Opsi Parameter Tambahan
+## Opsi Parameter
 
 ```powershell
-# Lewati pengecekan SSH board
+.\install.ps1 -Distro Ubuntu-22.04
 .\install.ps1 -SkipBoardCheck
-
-# Lewati prompt folder SDK jika belum ada
 .\install.ps1 -SkipSdkPrompt
-
-# Tentukan distro WSL2 tertentu dan jangan langsung start server
-.\install.ps1 -Distro Ubuntu -NoStart
+.\install.ps1 -NoStart
 ```
 
-## Menjalankan Ulang Setelah Instalasi
+## Menjalankan Ulang
 
-Cukup double-click **`start-edge-vision.bat`**. Browser akan otomatis membuka `http://localhost:3000`.
+Double-click **`start-edge-vision.bat`** — aplikasi berjalan native di Windows dan otomatis memanggil WSL2 saat mengakses SDK/TPU/TDL/SSH.

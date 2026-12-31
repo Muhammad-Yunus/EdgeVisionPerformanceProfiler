@@ -1,5 +1,3 @@
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import type {
   TargetRecord,
   TimelineData,
@@ -11,8 +9,7 @@ import type {
   LiveTelemetrySnapshot,
 } from '../../shared/types.js';
 import { shellSingleQuote } from './validation.js';
-
-const execFileAsync = promisify(execFile);
+import { runSshCommand } from './wslBridge.js';
 
 export interface SshProbeResult {
   reachable: boolean;
@@ -41,37 +38,15 @@ export interface CaptureOutput {
   logs: LogEntry[];
 }
 
-function sshArgs(
-  target: Pick<TargetRecord, 'sshHost' | 'sshUser' | 'sshPort'>,
-  remoteCmd: string
-): string[] {
-  return [
-    '-o',
-    'BatchMode=yes',
-    '-o',
-    'ConnectTimeout=4',
-    '-o',
-    'StrictHostKeyChecking=accept-new',
-    '-p',
-    String(target.sshPort),
-    '--',
-    `${target.sshUser}@${target.sshHost}`,
-    remoteCmd,
-  ];
-}
-
 export async function testSshConnection(
   target: Pick<TargetRecord, 'sshHost' | 'sshUser' | 'sshPort'>
 ): Promise<SshProbeResult> {
   const started = Date.now();
   try {
-    const { stdout } = await execFileAsync(
-      'ssh',
-      sshArgs(
-        target,
-        'uname -sr && cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || true'
-      ),
-      { timeout: 5500, maxBuffer: 64 * 1024 }
+    const { stdout } = await runSshCommand(
+      target,
+      'uname -sr && cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || true',
+      { timeoutMs: 5500, maxBuffer: 64 * 1024 }
     );
     const lines = stdout.trim().split('\n').filter(Boolean);
     return {
@@ -112,10 +87,10 @@ const TELEMETRY_SNIPPET = [
 export async function fetchLiveTelemetry(
   target: TargetRecord
 ): Promise<LiveTelemetrySnapshot> {
-  const { stdout, stderr } = await execFileAsync(
-    'ssh',
-    sshArgs(target, TELEMETRY_SNIPPET),
-    { timeout: 12000, maxBuffer: 2 * 1024 * 1024 }
+  const { stdout, stderr } = await runSshCommand(
+    target,
+    TELEMETRY_SNIPPET,
+    { timeoutMs: 12000, maxBuffer: 2 * 1024 * 1024 }
   );
 
   const sections = splitTelemetrySections(stdout);
@@ -194,10 +169,10 @@ export async function runCaptureSession(opts: {
     TELEMETRY_SNIPPET,
   ].join('; ');
 
-  const { stdout, stderr } = await execFileAsync(
-    'ssh',
-    sshArgs(opts.target, remoteCmd),
-    { timeout: 60000, maxBuffer: 4 * 1024 * 1024 }
+  const { stdout, stderr } = await runSshCommand(
+    opts.target,
+    remoteCmd,
+    { timeoutMs: 60000, maxBuffer: 4 * 1024 * 1024 }
   );
 
   const sections = splitTelemetrySections(stdout);
