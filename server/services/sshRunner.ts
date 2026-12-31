@@ -213,10 +213,8 @@ export async function runCaptureSession(opts: {
     'command -v stdbuf >/dev/null 2>&1 && EV_RUN="stdbuf -oL -eL"',
     `trap 'rm -f "$EV_TO_FLAG"; [ -n "$WATCH_PID" ] && kill "$WATCH_PID" 2>/dev/null || true; if [ -n "$BIN_PID" ]; then kill -USR1 "$BIN_PID" 2>/dev/null || true; sleep 1; kill -KILL "$BIN_PID" 2>/dev/null || true; fi' HUP INT TERM`,
     'T_START=$(date +%s%N 2>/dev/null || echo 0)',
-    `DUOS_MQTT_HOST="\${DUOS_MQTT_HOST:-127.0.0.1}" DUOS_MQTT_PORT="\${DUOS_MQTT_PORT:-1883}" $EV_RUN ${binCmd} >"$EV_OUT" 2>"$EV_ERR" </dev/null &`,
-    'BIN_PID=$!',
-    `(i=0; while [ "$i" -lt ${remoteTimeoutSec} ]; do kill -0 "$BIN_PID" 2>/dev/null || exit 0; sleep 1; i=$((i + 1)); done; : > "$EV_TO_FLAG"; kill -USR1 "$BIN_PID" 2>/dev/null || true; j=0; while [ "$j" -lt 25 ]; do kill -0 "$BIN_PID" 2>/dev/null || exit 0; sleep 0.1 2>/dev/null || { sleep 1; j=$((j + 9)); }; j=$((j + 1)); done; kill -KILL "$BIN_PID" 2>/dev/null || true) </dev/null >/dev/null 2>&1 &`,
-    'WATCH_PID=$!',
+    `DUOS_MQTT_HOST="\${DUOS_MQTT_HOST:-127.0.0.1}" DUOS_MQTT_PORT="\${DUOS_MQTT_PORT:-1883}" $EV_RUN ${binCmd} >"$EV_OUT" 2>"$EV_ERR" </dev/null & BIN_PID=$!`,
+    `(i=0; while [ "$i" -lt ${remoteTimeoutSec} ]; do kill -0 "$BIN_PID" 2>/dev/null || exit 0; sleep 1; i=$((i + 1)); done; : > "$EV_TO_FLAG"; kill -USR1 "$BIN_PID" 2>/dev/null || true; j=0; while [ "$j" -lt 25 ]; do kill -0 "$BIN_PID" 2>/dev/null || exit 0; sleep 0.1 2>/dev/null || { sleep 1; j=$((j + 9)); }; j=$((j + 1)); done; kill -KILL "$BIN_PID" 2>/dev/null || true) </dev/null >/dev/null 2>&1 & WATCH_PID=$!`,
     // Wait up to remoteTimeoutSec + 5s in case process survives SIGKILL (D-state kernel stuck)
     'EV_WAIT=0',
     `EV_MAX_WAIT=$((${remoteTimeoutSec} + 6))`,
