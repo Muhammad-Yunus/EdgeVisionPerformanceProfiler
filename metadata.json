@@ -1,0 +1,6 @@
+{
+  "name": "Edge Vision — Performance Profiler",
+  "description": "Hardware-grounded performance profiler for Milk-V Duo S (Sophgo SG2000) edge vision pipelines with synchronized TPU/CPU timelines, PMU counters, ION memory inspection, and static model operator analysis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

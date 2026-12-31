@@ -1,0 +1,718 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import type {
+  TargetRecord,
+  TimelineData,
+  TimelineSpan,
+  CounterPoint,
+  CountersDetailData,
+  IonHeapBlock,
+  LogEntry,
+  LiveTelemetrySnapshot,
+} from '../../shared/types.js';
+import { shellSingleQuote } from './validation.js';
+
+const execFileAsync = promisify(execFile);
+
+export interface SshProbeResult {
+  reachable: boolean;
+  message: string;
+  latencyMs?: number;
+  kernelInfo?: string;
+}
+
+export interface CaptureOutput {
+  mode: 'live-ssh';
+  triggerFrame: number | null;
+  fps: number | null;
+  avgFrameMs: number | null;
+  tpuMs: number | null;
+  cpuMs: number | null;
+  tiuMs: number | null;
+  tdmaMs: number | null;
+  tpuCycles: number | null;
+  tpuFreqMhz: number | null;
+  ionMemMb: number | null;
+  ddrReadMb: number | null;
+  ddrWriteMb: number | null;
+  socTempC: number | null;
+  timeline: TimelineData;
+  countersDetail: CountersDetailData;
+  logs: LogEntry[];
+}
+
+function sshArgs(
+  target: Pick<TargetRecord, 'sshHost' | 'sshUser' | 'sshPort'>,
+  remoteCmd: string
+): string[] {
+  return [
+    '-o',
+    'BatchMode=yes',
+    '-o',
+    'ConnectTimeout=4',
+    '-o',
+    'StrictHostKeyChecking=accept-new',
+    '-p',
+    String(target.sshPort),
+    '--',
+    `${target.sshUser}@${target.sshHost}`,
+    remoteCmd,
+  ];
+}
+
+export async function testSshConnection(
+  target: Pick<TargetRecord, 'sshHost' | 'sshUser' | 'sshPort'>
+): Promise<SshProbeResult> {
+  const started = Date.now();
+  try {
+    const { stdout } = await execFileAsync(
+      'ssh',
+      sshArgs(
+        target,
+        'uname -sr && cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || true'
+      ),
+      { timeout: 5500, maxBuffer: 64 * 1024 }
+    );
+    const lines = stdout.trim().split('\n').filter(Boolean);
+    return {
+      reachable: true,
+      latencyMs: Date.now() - started,
+      kernelInfo: lines[0] || 'Linux',
+      message: `Connected to ${target.sshUser}@${target.sshHost}:${target.sshPort}`,
+    };
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : 'Connection failed';
+    return {
+      reachable: false,
+      latencyMs: Date.now() - started,
+      message: reason.includes('ENOENT')
+        ? 'SSH client binary not found on this host.'
+        : `Cannot reach ${target.sshUser}@${target.sshHost}:${target.sshPort} via passwordless SSH (${reason.split('\n')[0]}).`,
+    };
+  }
+}
+
+const TELEMETRY_SNIPPET = [
+  'echo "===TPU_PROFILING==="',
+  'cat /proc/tpu/usage_profiling 2>/dev/null || true',
+  'echo "===ION_SUMMARY==="',
+  'cat /sys/kernel/debug/ion/cvi_carveout_heap_dump/summary 2>/dev/null || true',
+  'echo "===VB_INFO==="',
+  'cat /proc/cvitek/vb 2>/dev/null || true',
+  'echo "===VI_INFO==="',
+  'cat /proc/cvitek/vi 2>/dev/null | head -n 60 || true',
+  'echo "===VPSS_INFO==="',
+  'cat /proc/cvitek/vpss 2>/dev/null | head -n 60 || true',
+  'echo "===THERMAL==="',
+  'cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || true',
+  'echo "===DMESG==="',
+  'dmesg 2>/dev/null | tail -n 80 || true',
+].join('; ');
+
+export async function fetchLiveTelemetry(
+  target: TargetRecord
+): Promise<LiveTelemetrySnapshot> {
+  const { stdout, stderr } = await execFileAsync(
+    'ssh',
+    sshArgs(target, TELEMETRY_SNIPPET),
+    { timeout: 12000, maxBuffer: 2 * 1024 * 1024 }
+  );
+
+  const sections = splitTelemetrySections(stdout);
+  const ion = parseIonSummary(sections.ionRaw, target.ionHeapMb);
+  const vb = parseVbInfo(sections.vbRaw);
+  const tempC = parseThermal(sections.thermalRaw);
+  const nowTs = new Date().toISOString().slice(11, 23);
+
+  const logs: LogEntry[] = [
+    ...sections.viRaw.split('\n').filter(Boolean).map((m) => ({
+      ts: nowTs, source: 'vi' as const, level: 'INFO' as const, message: m,
+    })),
+    ...sections.vpssRaw.split('\n').filter(Boolean).map((m) => ({
+      ts: nowTs, source: 'vpss' as const, level: 'INFO' as const, message: m,
+    })),
+    ...sections.dmesgRaw.split('\n').filter(Boolean).map((m) => ({
+      ts: nowTs,
+      source: 'dmesg' as const,
+      level: /error|fail|warn|timeout/i.test(m) ? ('WARN' as const) : ('INFO' as const),
+      message: m,
+    })),
+    ...stderr.split('\n').filter(Boolean).map((m) => ({
+      ts: nowTs, source: 'stderr' as const, level: 'WARN' as const, message: m,
+    })),
+  ];
+
+  return {
+    capturedAt: new Date().toISOString(),
+    targetHost: `${target.sshUser}@${target.sshHost}:${target.sshPort}`,
+    socTempC: tempC,
+    tpuUsageRaw: sections.tpuRaw,
+    ionSummaryRaw: sections.ionRaw,
+    vbRaw: sections.vbRaw,
+    ionHeaps: ion.heaps,
+    ionUsedMb: ion.usedMb,
+    ionTotalMb: ion.totalMb,
+    ionPeakMb: ion.peakMb,
+    vbPoolCount: vb.poolCount,
+    vbPoolUsedMb: vb.usedMb,
+    vbPoolTotalMb: vb.totalMb,
+    logs,
+  };
+}
+
+export async function runCaptureSession(opts: {
+  target: TargetRecord;
+  binaryPath: string;
+  cvimodelPath?: string;
+  extraArgs?: string[];
+  enablePmu: boolean;
+}): Promise<CaptureOutput> {
+  const probe = await testSshConnection(opts.target);
+  if (!probe.reachable) {
+    throw new Error(probe.message);
+  }
+
+  const args: string[] = [];
+  if (opts.cvimodelPath) args.push(shellSingleQuote(opts.cvimodelPath));
+  if (opts.extraArgs) {
+    for (const a of opts.extraArgs) args.push(shellSingleQuote(a));
+  }
+
+  const envPrefix = opts.enablePmu ? 'TPU_ENABLE_PMU=1 ' : '';
+  const binCmd = `${envPrefix}${shellSingleQuote(opts.binaryPath)}${args.length ? ' ' + args.join(' ') : ''}`;
+
+  // Capture real monotonic wall-clock timing around the target binary invocation + real kernel telemetry
+  const remoteCmd = [
+    'T_START=$(date +%s%N 2>/dev/null || echo 0)',
+    `${binCmd}`,
+    'EXIT_CODE=$?',
+    'T_END=$(date +%s%N 2>/dev/null || echo 0)',
+    'echo "===EV_META==="',
+    'echo "exit_code=$EXIT_CODE"',
+    'echo "wall_start_ns=$T_START"',
+    'echo "wall_end_ns=$T_END"',
+    TELEMETRY_SNIPPET,
+  ].join('; ');
+
+  const { stdout, stderr } = await execFileAsync(
+    'ssh',
+    sshArgs(opts.target, remoteCmd),
+    { timeout: 60000, maxBuffer: 4 * 1024 * 1024 }
+  );
+
+  const sections = splitTelemetrySections(stdout);
+  const meta = parseMetaSection(sections.metaRaw);
+  if (meta.exitCode !== null && meta.exitCode !== 0) {
+    const errPreview = (stderr.trim() || sections.beforeMeta.trim()).split('\n').slice(-5).join(' | ');
+    throw new Error(
+      `Remote binary exited with code ${meta.exitCode}${errPreview ? `: ${errPreview}` : ''}`
+    );
+  }
+
+  const wallElapsedMs =
+    meta.wallStartNs && meta.wallEndNs && meta.wallEndNs > meta.wallStartNs
+      ? Number(((meta.wallEndNs - meta.wallStartNs) / 1_000_000).toFixed(2))
+      : null;
+
+  const pmu = parseTpuPmu(sections.beforeMeta, sections.tpuRaw);
+  const ion = parseIonSummary(sections.ionRaw, opts.target.ionHeapMb);
+  const vb = parseVbInfo(sections.vbRaw);
+  const tempC = parseThermal(sections.thermalRaw);
+  const stageMarkers = parseStructuredStageMarkers(sections.beforeMeta);
+
+  // Derive strictly truthful aggregate metrics (null when not emitted by target)
+  const avgFrameMs =
+    stageMarkers.frameMs ?? pmu.totalFrameMs ?? null;
+  const tiuMs = pmu.tiuMs;
+  const tdmaMs = pmu.tdmaMs;
+  const tpuMs =
+    pmu.tpuMs ??
+    (tiuMs !== null && tdmaMs !== null ? Number((tiuMs + tdmaMs).toFixed(2)) : null);
+  const cpuMs =
+    avgFrameMs !== null && tpuMs !== null && avgFrameMs >= tpuMs
+      ? Number((avgFrameMs - tpuMs).toFixed(2))
+      : stageMarkers.cpuTotalMs;
+  const fps =
+    pmu.fps ?? (avgFrameMs !== null && avgFrameMs > 0 ? Number((1000 / avgFrameMs).toFixed(1)) : null);
+
+  // Build timeline spans strictly from real emitted stage markers and real PMU summaries
+  const spans: TimelineSpan[] = [...stageMarkers.spans];
+  let tpuWindowStartMs: number | null = stageMarkers.tpuStartMs;
+  let tpuWindowEndMs: number | null = stageMarkers.tpuEndMs;
+
+  if (tpuMs !== null && !spans.some((s) => s.track === 'tpu_tiu' || s.track === 'tpu_tdma')) {
+    const start = tpuWindowStartMs ?? 0;
+    tpuWindowStartMs = start;
+    tpuWindowEndMs = Number((start + tpuMs).toFixed(2));
+    if (tiuMs !== null) {
+      spans.push({
+        id: 'pmu-tiu-agg',
+        track: 'tpu_tiu',
+        label: 'TIU Compute Active (PMU)',
+        sublabel: `(${tiuMs.toFixed(2)} ms)`,
+        startMs: start,
+        durationMs: tiuMs,
+        kind: 'tiu',
+        details: {
+          Source: 'TPU_ENABLE_PMU=1 hardware aggregate',
+          Duration: `${tiuMs.toFixed(2)} ms`,
+          ...(pmu.tpuFreqMhz ? { Frequency: `${pmu.tpuFreqMhz} MHz` } : {}),
+          ...(pmu.tpuCyclesM ? { Cycles: `${pmu.tpuCyclesM.toFixed(2)}M` } : {}),
+        },
+      });
+    }
+    if (tdmaMs !== null) {
+      spans.push({
+        id: 'pmu-tdma-agg',
+        track: 'tpu_tdma',
+        label: 'TDMA Transfer Active (PMU)',
+        sublabel: `(${tdmaMs.toFixed(2)} ms)`,
+        startMs: start,
+        durationMs: tdmaMs,
+        kind: 'tdma',
+        details: {
+          Source: 'TPU_ENABLE_PMU=1 hardware aggregate',
+          Duration: `${tdmaMs.toFixed(2)} ms`,
+          ...(pmu.ddrReadMb !== null ? { DDR_Read: `${pmu.ddrReadMb.toFixed(2)} MB` } : {}),
+          ...(pmu.ddrWriteMb !== null ? { DDR_Write: `${pmu.ddrWriteMb.toFixed(2)} MB` } : {}),
+        },
+      });
+    }
+    if (tiuMs === null && tdmaMs === null) {
+      spans.push({
+        id: 'pmu-tpu-total',
+        track: 'tpu_tiu',
+        label: 'CVI_NN_Forward (measured)',
+        sublabel: `(${tpuMs.toFixed(2)} ms)`,
+        startMs: start,
+        durationMs: tpuMs,
+        kind: 'tiu',
+        details: { Source: 'Measured TPU invocation window' },
+      });
+    }
+  }
+
+  const maxSpanEnd = spans.reduce(
+    (max, s) => Math.max(max, s.startMs + s.durationMs),
+    avgFrameMs ?? wallElapsedMs ?? 0
+  );
+  const durationMs = maxSpanEnd > 0 ? Number((Math.ceil(maxSpanEnd / 5) * 5).toFixed(1)) : 0;
+
+  // Build real counter series ONLY from real samples emitted by stdout/proc
+  const counters: CounterPoint[] = stageMarkers.counters;
+  const totalBytesRead = pmu.ddrReadMb !== null ? Math.round(pmu.ddrReadMb * 1024 * 1024) : null;
+  const totalBytesWrite = pmu.ddrWriteMb !== null ? Math.round(pmu.ddrWriteMb * 1024 * 1024) : null;
+  const tiuActivePct =
+    tpuMs !== null && tpuMs > 0 && tiuMs !== null
+      ? Number(((tiuMs / tpuMs) * 100).toFixed(1))
+      : null;
+  const tdmaActivePct =
+    tpuMs !== null && tpuMs > 0 && tdmaMs !== null
+      ? Number(((tdmaMs / tpuMs) * 100).toFixed(1))
+      : null;
+
+  const timeline: TimelineData = {
+    durationMs,
+    tpuWindowStartMs,
+    tpuWindowEndMs,
+    cursorDefaultMs: tpuWindowStartMs !== null && tpuWindowEndMs !== null
+      ? Number(((tpuWindowStartMs + tpuWindowEndMs) / 2).toFixed(2))
+      : 0,
+    ionHeapMb: ion.totalMb ?? opts.target.ionHeapMb,
+    spans,
+    counters,
+    flameGraph: stageMarkers.flameGraph,
+    instrumentationSource:
+      stageMarkers.spans.length > 0
+        ? 'Binary [EV_TRACE] stage timestamps + TPU PMU'
+        : pmu.tpuMs !== null || pmu.tiuMs !== null || pmu.tdmaMs !== null
+          ? 'TPU_ENABLE_PMU=1 hardware aggregate'
+          : wallElapsedMs !== null
+            ? `Wall-clock binary run (${wallElapsedMs.toFixed(1)} ms)`
+            : 'Kernel telemetry snapshot',
+  };
+
+  const countersDetail: CountersDetailData = {
+    pmuEnabled: opts.enablePmu,
+    tiuCycles: pmu.tiuCycles,
+    tdmaCycles: pmu.tdmaCycles,
+    tiuActivePct,
+    tdmaActivePct,
+    tpuPeakUtilPct: pmu.peakUtilPct,
+    ddrReadBytes: totalBytesRead,
+    ddrWriteBytes: totalBytesWrite,
+    ddrPeakBwGbps: pmu.peakBwGbps,
+    ddrAvgBwGbps: pmu.avgBwGbps,
+    theoreticalMaxBwGbps: null,
+    ionTotalMb: ion.totalMb,
+    ionUsedMb: ion.usedMb,
+    ionPeakMb: ion.peakMb,
+    ionFragmentationPct: ion.fragmentationPct,
+    vbPoolCount: vb.poolCount,
+    vbPoolUsedMb: vb.usedMb,
+    vbPoolTotalMb: vb.totalMb,
+    ionHeaps: ion.heaps,
+    ionSummaryRaw: sections.ionRaw,
+    vbRaw: sections.vbRaw,
+    tpuUsageRaw: [sections.tpuRaw, pmu.matchedLines.join('\n')].filter(Boolean).join('\n').trim(),
+  };
+
+  const nowTs = new Date().toISOString().slice(11, 23);
+  const logs: LogEntry[] = [
+    ...sections.beforeMeta
+      .split('\n')
+      .filter(Boolean)
+      .slice(-200)
+      .map((line) => ({
+        ts: nowTs,
+        source: /\[?PMU\]?|TIU|TDMA|CVI_NN/i.test(line) ? ('pmu' as const) : ('stdout' as const),
+        level: /error|fail|warn/i.test(line) ? ('WARN' as const) : ('INFO' as const),
+        message: line,
+      })),
+    ...stderr
+      .split('\n')
+      .filter(Boolean)
+      .slice(-80)
+      .map((line) => ({
+        ts: nowTs,
+        source: 'stderr' as const,
+        level: 'WARN' as const,
+        message: line,
+      })),
+    ...sections.viRaw.split('\n').filter(Boolean).map((line) => ({
+      ts: nowTs,
+      source: 'vi' as const,
+      level: 'INFO' as const,
+      message: line,
+    })),
+    ...sections.vpssRaw.split('\n').filter(Boolean).map((line) => ({
+      ts: nowTs,
+      source: 'vpss' as const,
+      level: 'INFO' as const,
+      message: line,
+    })),
+    ...sections.dmesgRaw.split('\n').filter(Boolean).map((line) => ({
+      ts: nowTs,
+      source: 'dmesg' as const,
+      level: /error|fail|warn/i.test(line) ? ('WARN' as const) : ('DEBUG' as const),
+      message: line,
+    })),
+  ];
+
+  return {
+    mode: 'live-ssh',
+    triggerFrame: stageMarkers.triggerFrame ?? pmu.triggerFrame,
+    fps,
+    avgFrameMs,
+    tpuMs,
+    cpuMs,
+    tiuMs,
+    tdmaMs,
+    tpuCycles: pmu.tpuCyclesM,
+    tpuFreqMhz: pmu.tpuFreqMhz,
+    ionMemMb: ion.usedMb,
+    ddrReadMb: pmu.ddrReadMb,
+    ddrWriteMb: pmu.ddrWriteMb,
+    socTempC: tempC,
+    timeline,
+    countersDetail,
+    logs,
+  };
+}
+
+function splitTelemetrySections(stdout: string) {
+  const markers = [
+    '===EV_META===',
+    '===TPU_PROFILING===',
+    '===ION_SUMMARY===',
+    '===VB_INFO===',
+    '===VI_INFO===',
+    '===VPSS_INFO===',
+    '===THERMAL===',
+    '===DMESG===',
+  ];
+
+  const getSection = (marker: string): string => {
+    const startIdx = stdout.indexOf(marker);
+    if (startIdx < 0) return '';
+    const after = startIdx + marker.length;
+    let end = stdout.length;
+    for (const m of markers) {
+      if (m === marker) continue;
+      const idx = stdout.indexOf(m, after);
+      if (idx >= 0 && idx < end) end = idx;
+    }
+    return stdout.slice(after, end).trim();
+  };
+
+  let firstMarkerIdx = stdout.length;
+  for (const m of markers) {
+    const idx = stdout.indexOf(m);
+    if (idx >= 0 && idx < firstMarkerIdx) firstMarkerIdx = idx;
+  }
+
+  return {
+    beforeMeta: stdout.slice(0, firstMarkerIdx).trim(),
+    metaRaw: getSection('===EV_META==='),
+    tpuRaw: getSection('===TPU_PROFILING==='),
+    ionRaw: getSection('===ION_SUMMARY==='),
+    vbRaw: getSection('===VB_INFO==='),
+    viRaw: getSection('===VI_INFO==='),
+    vpssRaw: getSection('===VPSS_INFO==='),
+    thermalRaw: getSection('===THERMAL==='),
+    dmesgRaw: getSection('===DMESG==='),
+  };
+}
+
+function parseMetaSection(raw: string) {
+  const num = (key: string): number | null => {
+    const m = raw.match(new RegExp(`${key}=(-?[0-9]+)`));
+    return m ? Number(m[1]) : null;
+  };
+  return {
+    exitCode: num('exit_code'),
+    wallStartNs: num('wall_start_ns'),
+    wallEndNs: num('wall_end_ns'),
+  };
+}
+
+function parseThermal(raw: string): number | null {
+  const val = Number(raw.trim().split('\n')[0]);
+  if (!Number.isFinite(val) || val <= 0) return null;
+  return val > 1000 ? Number((val / 1000).toFixed(1)) : Number(val.toFixed(1));
+}
+
+function parseIonSummary(raw: string, configuredHeapMb: number) {
+  const heaps: IonHeapBlock[] = [];
+  let usedKb: number | null = null;
+  let totalKb: number | null = null;
+  let peakKb: number | null = null;
+  let fragmentationPct: number | null = null;
+
+  for (const rawLine of raw.split('\n')) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('---') || /^client\s+pid/i.test(line)) continue;
+
+    const totalMatch = line.match(/^total\s+([0-9]+)\s*(KB|B|MB)?/i);
+    if (totalMatch && !/heap|carveout/i.test(line)) {
+      usedKb = toKb(Number(totalMatch[1]), totalMatch[2]);
+      continue;
+    }
+    const heapTotalMatch = line.match(/(?:carveout\s+)?heap\s+total\s+([0-9]+)\s*(KB|B|MB)?/i);
+    if (heapTotalMatch) {
+      totalKb = toKb(Number(heapTotalMatch[1]), heapTotalMatch[2]);
+      continue;
+    }
+    const peakMatch = line.match(/peak(?:\s+allocated)?\s+([0-9]+)\s*(KB|B|MB)?/i);
+    if (peakMatch) {
+      peakKb = toKb(Number(peakMatch[1]), peakMatch[2]);
+      continue;
+    }
+    const fragMatch = line.match(/fragmentation(?:\s+index)?\s+([0-9]+(?:\.[0-9]+)?)\s*%/i);
+    if (fragMatch) {
+      fragmentationPct = Number(fragMatch[1]);
+      continue;
+    }
+
+    // Real kernel summary line: "<client> <pid> <size> [KB|B]"
+    const clientMatch = line.match(/^([a-zA-Z0-9._-]+)\s+(\d+)\s+(\d+)\s*(KB|B|MB)?/i);
+    if (clientMatch) {
+      const sizeKb = toKb(Number(clientMatch[3]), clientMatch[4] || 'B');
+      const sizeMb = Number((sizeKb / 1024).toFixed(2));
+      heaps.push({
+        name: `${clientMatch[1]} (pid ${clientMatch[2]})`,
+        pool: 'cvi_carveout',
+        physAddr: '—',
+        sizeMb,
+        usedMb: sizeMb,
+        allocs: 1,
+        peakMb: sizeMb,
+        status: 'Active',
+      });
+    }
+  }
+
+  const usedMb =
+    usedKb !== null
+      ? Number((usedKb / 1024).toFixed(2))
+      : heaps.length > 0
+        ? Number(heaps.reduce((s, h) => s + h.usedMb, 0).toFixed(2))
+        : null;
+  const totalMb =
+    totalKb !== null
+      ? Number((totalKb / 1024).toFixed(2))
+      : configuredHeapMb > 0
+        ? configuredHeapMb
+        : null;
+  const peakMb = peakKb !== null ? Number((peakKb / 1024).toFixed(2)) : usedMb;
+
+  return { heaps, usedMb, totalMb, peakMb, fragmentationPct };
+}
+
+function toKb(value: number, unit?: string): number {
+  const u = (unit || 'B').toUpperCase();
+  if (u === 'MB') return value * 1024;
+  if (u === 'KB') return value;
+  return value / 1024;
+}
+
+function parseVbInfo(raw: string) {
+  let poolCount = 0;
+  let totalBytes = 0;
+  let usedBytes = 0;
+
+  for (const line of raw.split('\n')) {
+    const poolMatch = line.match(/BlkSize\s*[:=]\s*(\d+)/i);
+    const cntMatch = line.match(/BlkCnt\s*[:=]\s*(\d+)/i);
+    const usedMatch = line.match(/Used\s*[:=]\s*(\d+)/i);
+    if (poolMatch && cntMatch) {
+      poolCount += 1;
+      const blkSize = Number(poolMatch[1]);
+      const blkCnt = Number(cntMatch[1]);
+      totalBytes += blkSize * blkCnt;
+      if (usedMatch) usedBytes += blkSize * Number(usedMatch[1]);
+    }
+  }
+
+  return {
+    poolCount,
+    totalMb: poolCount > 0 ? Number((totalBytes / (1024 * 1024)).toFixed(2)) : null,
+    usedMb: poolCount > 0 ? Number((usedBytes / (1024 * 1024)).toFixed(2)) : null,
+  };
+}
+
+function parseTpuPmu(stdout: string, tpuRaw: string) {
+  const combined = `${stdout}\n${tpuRaw}`;
+  const matchedLines = combined
+    .split('\n')
+    .filter((l) => /TIU|TDMA|CVI_NN|PMU|DDR\s*(?:read|write)|cycles|freq/i.test(l));
+
+  const grabMs = (re: RegExp): number | null => {
+    const m = combined.match(re);
+    return m ? Number(m[1]) : null;
+  };
+  const grabNum = (re: RegExp): number | null => {
+    const m = combined.match(re);
+    return m ? Number(m[1].replace(/,/g, '')) : null;
+  };
+
+  const tiuMs = grabMs(/TIU[^0-9\n]*([0-9]+(?:\.[0-9]+)?)\s*ms/i);
+  const tdmaMs = grabMs(/TDMA[^0-9\n]*([0-9]+(?:\.[0-9]+)?)\s*ms/i);
+  const tpuMs = grabMs(/(?:CVI_NN_Forward|tpu(?:_time)?|inference)[^0-9\n]*([0-9]+(?:\.[0-9]+)?)\s*ms/i);
+  const totalFrameMs = grabMs(/(?:total_frame|frame_time|avg_frame)[^0-9\n]*([0-9]+(?:\.[0-9]+)?)\s*ms/i);
+  const fps = grabNum(/([0-9]+(?:\.[0-9]+)?)\s*FPS/i);
+  const tpuFreqMhz = grabNum(/(?:TPU\s*(?:Clock|Freq)|freq)[^0-9\n]*([0-9]+)\s*MHz/i);
+  const rawCycles = grabNum(/([0-9,]+(?:\.[0-9]+)?)\s*(M)?\s*cycles/i);
+  const cyclesIsM = /([0-9,]+(?:\.[0-9]+)?)\s*M\s*cycles/i.test(combined);
+  const tpuCyclesM =
+    rawCycles !== null
+      ? Number((cyclesIsM || rawCycles < 5000 ? rawCycles : rawCycles / 1_000_000).toFixed(2))
+      : null;
+
+  const ddrReadMb = parseBytesToMb(combined, /DDR\s*read(?:\s*bytes)?[^0-9\n]*([0-9,]+(?:\.[0-9]+)?)\s*(MB|KB|B)/i);
+  const ddrWriteMb = parseBytesToMb(combined, /DDR\s*write(?:\s*bytes)?[^0-9\n]*([0-9,]+(?:\.[0-9]+)?)\s*(MB|KB|B)/i);
+  const peakUtilPct = grabNum(/(?:peak\s*util|tpu\s*util(?:ization)?)[^0-9\n]*([0-9]+(?:\.[0-9]+)?)\s*%/i);
+  const peakBwGbps = grabNum(/peak\s*bw[^0-9\n]*([0-9]+(?:\.[0-9]+)?)\s*GB\/s/i);
+  const avgBwGbps = grabNum(/avg(?:\s*ddr)?\s*bw[^0-9\n]*([0-9]+(?:\.[0-9]+)?)\s*GB\/s/i);
+  const triggerFrame = grabNum(/Frame\s*#?(\d+)/i);
+
+  return {
+    tiuMs,
+    tdmaMs,
+    tpuMs,
+    totalFrameMs,
+    fps,
+    tpuFreqMhz: tpuFreqMhz ? Math.round(tpuFreqMhz) : null,
+    tpuCyclesM,
+    tiuCycles:
+      tpuCyclesM !== null && tiuMs !== null && tdmaMs !== null && tiuMs + tdmaMs > 0
+        ? Math.round(tpuCyclesM * 1_000_000 * (tiuMs / (tiuMs + tdmaMs)))
+        : null,
+    tdmaCycles:
+      tpuCyclesM !== null && tiuMs !== null && tdmaMs !== null && tiuMs + tdmaMs > 0
+        ? Math.round(tpuCyclesM * 1_000_000 * (tdmaMs / (tiuMs + tdmaMs)))
+        : null,
+    ddrReadMb,
+    ddrWriteMb,
+    peakUtilPct,
+    peakBwGbps,
+    avgBwGbps,
+    triggerFrame: triggerFrame ? Math.round(triggerFrame) : null,
+    matchedLines,
+  };
+}
+
+function parseBytesToMb(text: string, re: RegExp): number | null {
+  const m = text.match(re);
+  if (!m) return null;
+  const val = Number(m[1].replace(/,/g, ''));
+  const unit = m[2].toUpperCase();
+  if (unit === 'MB') return Number(val.toFixed(2));
+  if (unit === 'KB') return Number((val / 1024).toFixed(2));
+  return Number((val / (1024 * 1024)).toFixed(2));
+}
+
+function parseStructuredStageMarkers(stdout: string) {
+  const spans: TimelineSpan[] = [];
+  const counters: CounterPoint[] = [];
+  let frameMs: number | null = null;
+  let cpuTotalMs: number | null = null;
+  let triggerFrame: number | null = null;
+  let tpuStartMs: number | null = null;
+  let tpuEndMs: number | null = null;
+
+  for (const line of stdout.split('\n')) {
+    if (!line.includes('[EV_TRACE]') && !line.includes('"ev_trace"')) continue;
+    try {
+      const jsonIdx = line.indexOf('{');
+      if (jsonIdx < 0) continue;
+      const obj = JSON.parse(line.slice(jsonIdx)) as Record<string, unknown>;
+      if (typeof obj.frame === 'number') triggerFrame = obj.frame;
+      if (typeof obj.frame_ms === 'number') frameMs = obj.frame_ms;
+      if (typeof obj.cpu_ms === 'number') cpuTotalMs = obj.cpu_ms;
+
+      if (typeof obj.track === 'string' && typeof obj.start_ms === 'number' && typeof obj.dur_ms === 'number') {
+        const track = obj.track as TimelineSpan['track'];
+        if (['mmf', 'cpu_pre', 'tpu_tiu', 'tpu_tdma', 'cpu_post'].includes(track)) {
+          const span: TimelineSpan = {
+            id: `ev-${spans.length}`,
+            track,
+            label: String(obj.label || track),
+            sublabel: `${obj.dur_ms.toFixed(2)}ms`,
+            startMs: obj.start_ms,
+            durationMs: obj.dur_ms,
+            kind:
+              track === 'mmf' ? 'mmf' : track === 'tpu_tiu' ? 'tiu' : track === 'tpu_tdma' ? 'tdma' : 'cpu',
+          };
+          spans.push(span);
+          if (track === 'tpu_tiu' || track === 'tpu_tdma') {
+            tpuStartMs = tpuStartMs === null ? span.startMs : Math.min(tpuStartMs, span.startMs);
+            tpuEndMs = tpuEndMs === null ? span.startMs + span.durationMs : Math.max(tpuEndMs, span.startMs + span.durationMs);
+          }
+        }
+      }
+
+      if (typeof obj.t_ms === 'number') {
+        counters.push({
+          tMs: obj.t_ms,
+          tpuUtilPct: typeof obj.tpu_util_pct === 'number' ? obj.tpu_util_pct : null,
+          ionAllocMb: typeof obj.ion_alloc_mb === 'number' ? obj.ion_alloc_mb : null,
+          ddrBwGbps: typeof obj.ddr_bw_gbps === 'number' ? obj.ddr_bw_gbps : null,
+        });
+      }
+    } catch {
+      // Ignore malformed trace marker lines
+    }
+  }
+
+  return {
+    spans,
+    counters,
+    frameMs,
+    cpuTotalMs,
+    triggerFrame,
+    tpuStartMs,
+    tpuEndMs,
+    flameGraph: null,
+  };
+}

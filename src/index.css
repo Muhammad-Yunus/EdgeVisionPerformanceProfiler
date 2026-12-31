@@ -1,0 +1,58 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-sans: "DM Sans", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-lime-bezel: #d3f53b;
+  --color-lime-band: #dff456;
+  --color-lime-tiu: #dbf052;
+  --color-lime-edge: #a7bd29;
+  --color-frame-charcoal: #5c5e5b;
+  --color-nav-gray: #727573;
+  --color-canvas-beige: #e9e8e2;
+  --color-canvas-soft: #efeee8;
+  --color-track-label: #e2e1da;
+  --color-hairline: #c8c7bf;
+  --color-tdma-blue: #bdcbd9;
+  --color-cpu-stone: #d3d6d9;
+  --color-ink: #1e201d;
+  --color-ink-muted: #5b5d58;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    background-color: #2f312e;
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle custom scrollbars for warm beige workspace */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: #e2e1da;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #b5b4ac;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #96958e;
+}
