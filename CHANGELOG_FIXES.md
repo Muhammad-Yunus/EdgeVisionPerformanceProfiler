@@ -12,4 +12,4 @@
 | Verifikasi | Repro sebelum fix: `node native\server.cjs` (cwd root) → exit dengan stack `server.cjs:234:2212`. Setelah fix + `npm run build:native`: `node native\server.cjs` hidup, `/api/health` 200, `/` 200 (len 1568, serve `dist/index.html`). EXE e2e: launcher hidup, port 3007 listening (default launcher, env `PORT`→3007), `/api/health` 200, `/` 200, jendela Edge `--app=http://localhost:3007` terbuka, `data/edge-vision.db` dibuat di ROOT (DB anchor `process.cwd()` benar, tanpa artifact `native/data`); `--shutdown` → launcher + port mati |
 | Pelajaran | Jangan pakai `import.meta.dirname` di kode yang akan di-bundle esbuild ke CJS flat; property `dirname`/`filename` hanya ada di runtime Node asli (ESM). Di proyek natify: path runtime wajib di-anchor ke `process.cwd()` (launcher menetapkan root), atau `__dirname` dari `import.meta.url` jika modul tetap satu berkas |
 | Log Keyword | import.meta.dirname, ERR_INVALID_ARG_TYPE, paths[0] undefined, server.cjs, natify bundle, FindRoot, cwd |
-| Deploy | BELUM di-commit (perbaikan server.ts belum masuk git) |
+| Deploy | ✅ committed `f01c3f9` (belum di-push ke origin) |
