@@ -21,26 +21,47 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-# --- Console helpers ---
+# --- Console helpers (explicit CRLF prevents staircase output after wsl.exe) ---
+function Write-CLine([string]$Msg = "", [ConsoleColor]$Color = [ConsoleColor]::Gray) {
+    $prev = [Console]::ForegroundColor
+    try {
+        [Console]::ForegroundColor = $Color
+        [Console]::Out.Write("`r$Msg`r`n")
+    } finally {
+        [Console]::ForegroundColor = $prev
+    }
+}
+
 function Write-Banner {
-    Write-Host ""
-    Write-Host "======================================================================" -ForegroundColor DarkGray
-    Write-Host "  Edge Vision - Performance Profiler (Milk-V Duo S / SG2000)" -ForegroundColor Yellow
-    Write-Host "  Windows + WSL2 Setup & Dependency Installer" -ForegroundColor Gray
-    Write-Host "======================================================================" -ForegroundColor DarkGray
-    Write-Host ""
+    Write-CLine ""
+    Write-CLine "======================================================================" DarkGray
+    Write-CLine "  Edge Vision - Performance Profiler (Milk-V Duo S / SG2000)" Yellow
+    Write-CLine "  Windows + WSL2 Setup & Dependency Installer" Gray
+    Write-CLine "======================================================================" DarkGray
+    Write-CLine ""
 }
 
 function Write-Step([string]$StepNum, [string]$Title) {
-    Write-Host ""
-    Write-Host "[$StepNum] $Title" -ForegroundColor Cyan
-    Write-Host "----------------------------------------------------------------------" -ForegroundColor DarkGray
+    Write-CLine ""
+    Write-CLine "[$StepNum] $Title" Cyan
+    Write-CLine "----------------------------------------------------------------------" DarkGray
 }
 
-function Write-Ok([string]$Msg)   { Write-Host "  [OK]   $Msg" -ForegroundColor Green }
-function Write-Warn([string]$Msg) { Write-Host "  [WARN] $Msg" -ForegroundColor Yellow }
-function Write-Err([string]$Msg)  { Write-Host "  [ERR]  $Msg" -ForegroundColor Red }
-function Write-Info([string]$Msg) { Write-Host "  [INFO] $Msg" -ForegroundColor Gray }
+function Write-Ok([string]$Msg)   { Write-CLine "  [OK]   $Msg" Green }
+function Write-Warn([string]$Msg) { Write-CLine "  [WARN] $Msg" Yellow }
+function Write-Err([string]$Msg)  { Write-CLine "  [ERR]  $Msg" Red }
+function Write-Info([string]$Msg) { Write-CLine "  [INFO] $Msg" Gray }
+
+function Read-CPrompt([string]$Prompt) {
+    [Console]::Out.Write("`r")
+    return (Read-Host $Prompt)
+}
+
+function Get-EvMarker([string]$Output) {
+    $m = [regex]::Match($Output, '__EV__([^\r\n]*)')
+    if ($m.Success) { return $m.Groups[1].Value.Trim() }
+    return ""
+}
 
 function ConvertTo-BashSingleQuote([string]$Value) {
     return "'" + ($Value -replace "'", "'\''") + "'"
@@ -81,6 +102,7 @@ function Invoke-WslCmd {
         }
     } finally {
         $ErrorActionPreference = $prevEap
+        [Console]::Out.Write("`r")
     }
 }
 
@@ -101,7 +123,7 @@ function Convert-WinToWslPath([string]$TargetDistro, [string]$WinPath) {
 
 function Read-YesNo([string]$Prompt, [bool]$DefaultYes = $true) {
     $hint = if ($DefaultYes) { "[Y/n]" } else { "[y/N]" }
-    $ans = Read-Host "  $Prompt $hint"
+    $ans = Read-CPrompt "  $Prompt $hint"
     if ([string]::IsNullOrWhiteSpace($ans)) { return $DefaultYes }
     return ($ans.Trim().ToLower() -in @("y", "yes", "ya"))
 }
@@ -171,11 +193,11 @@ if (-not [string]::IsNullOrWhiteSpace($Distro)) {
 } elseif ($distros.Count -eq 1) {
     $SelectedDistro = $distros[0]
 } else {
-    Write-Host "  Distro WSL2 terdeteksi:" -ForegroundColor White
+    Write-CLine "  Distro WSL2 terdeteksi:" White
     for ($i = 0; $i -lt $distros.Count; $i++) {
-        Write-Host "    [$($i + 1)] $($distros[$i])"
+        Write-CLine "    [$($i + 1)] $($distros[$i])" Gray
     }
-    $pick = Read-Host "  Pilih nomor distro (default: 1)"
+    $pick = Read-CPrompt "  Pilih nomor distro (default: 1)"
     $idx = 0
     if ([int]::TryParse($pick, [ref]$idx) -and $idx -ge 1 -and $idx -le $distros.Count) {
         $SelectedDistro = $distros[$idx - 1]
@@ -210,28 +232,40 @@ Write-Step "2/6" "Memeriksa dependency di dalam WSL2 ($SelectedDistro)..."
 $missingApt = @()
 $needNode = $false
 
-# Node.js check (require >= 20, recommend 22 LTS)
-$nodeRes = Invoke-WslCmd -TargetDistro $SelectedDistro -Command 'command -v node >/dev/null && node -v || echo MISSING' -PassThru
-if ($nodeRes.Output -match '^v(\d+)\.') {
+# Load nvm if installed in WSL2; ignore Windows /mnt/* node/npm shims
+$nodeEnvPrefix = '[ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1 || true'
+
+# Node.js check (require native Linux node >= 20)
+$nodeRes = Invoke-WslCmd -TargetDistro $SelectedDistro -Command "$nodeEnvPrefix; P=`$(command -v node 2>/dev/null || true); if [ -n `"`$P`" ] && [[ `"`$P`" != /mnt/* ]]; then echo `"__EV__`$P|`$(node -v)`"; else echo `"__EV__MISSING`"; fi" -PassThru
+$nodeMarker = Get-EvMarker $nodeRes.Output
+if ($nodeMarker -and $nodeMarker -ne "MISSING" -and $nodeMarker -match '\|v(\d+)\.') {
+    $nodeParts = $nodeMarker.Split('|')
+    $nodePath = $nodeParts[0]
+    $nodeVer = $nodeParts[1]
     $nodeMajor = [int]$Matches[1]
     if ($nodeMajor -ge 20) {
-        Write-Ok "Node.js $($nodeRes.Output)"
-        Add-Summary "Node.js" "OK" $nodeRes.Output
+        Write-Ok "Node.js $nodeVer ($nodePath)"
+        Add-Summary "Node.js" "OK" $nodeVer
     } else {
-        Write-Warn "Node.js $($nodeRes.Output) terlalu lama (disarankan v20/v22 LTS)."
+        Write-Warn "Node.js $nodeVer terlalu lama (disarankan v20/v22 LTS)."
         $needNode = $true
     }
 } else {
-    Write-Warn "Node.js belum terpasang di WSL2."
+    Write-Warn "Node.js Linux native belum terpasang di WSL2."
     $needNode = $true
 }
 
-# npm check
-$npmRes = Invoke-WslCmd -TargetDistro $SelectedDistro -Command 'command -v npm >/dev/null && npm -v || echo MISSING' -PassThru
-if ($npmRes.Output -ne "MISSING" -and $npmRes.Output -match '^\d+\.') {
-    Write-Ok "npm $($npmRes.Output)"
+# npm check (ignore Windows /mnt/* npm shim)
+$npmRes = Invoke-WslCmd -TargetDistro $SelectedDistro -Command "$nodeEnvPrefix; P=`$(command -v npm 2>/dev/null || true); if [ -n `"`$P`" ] && [[ `"`$P`" != /mnt/* ]]; then echo `"__EV__`$P|`$(npm -v)`"; elif [ -n `"`$P`" ]; then echo `"__EV__WIN|`$P`"; else echo `"__EV__MISSING`"; fi" -PassThru
+$npmMarker = Get-EvMarker $npmRes.Output
+if ($npmMarker.StartsWith("WIN|")) {
+    Write-Warn "npm yang terdeteksi berasal dari Windows ($($npmMarker.Substring(4))), bukan Linux WSL2."
+    $needNode = $true
+} elseif ($npmMarker -and $npmMarker -ne "MISSING" -and $npmMarker -match '\|(\d+\.[\d.]+)') {
+    $npmParts = $npmMarker.Split('|')
+    Write-Ok "npm $($npmParts[1]) ($($npmParts[0]))"
 } else {
-    Write-Warn "npm belum terpasang di WSL2."
+    Write-Warn "npm Linux native belum terpasang di WSL2."
     $needNode = $true
 }
 
@@ -246,8 +280,8 @@ $toolChecks = @(
 )
 
 foreach ($t in $toolChecks) {
-    $res = Invoke-WslCmd -TargetDistro $SelectedDistro -Command "command -v $($t.Cmd) >/dev/null && echo OK || echo MISSING" -PassThru
-    if ($res.Output -eq "OK") {
+    $res = Invoke-WslCmd -TargetDistro $SelectedDistro -Command "command -v $($t.Cmd) >/dev/null 2>&1 && echo __EV__OK || echo __EV__MISSING" -PassThru
+    if ((Get-EvMarker $res.Output) -eq "OK") {
         Write-Ok "$($t.Label)"
     } else {
         Write-Warn "$($t.Label) belum terpasang (paket: $($t.Pkg))"
@@ -258,7 +292,7 @@ foreach ($t in $toolChecks) {
 }
 
 if ($needNode -or $missingApt.Count -gt 0) {
-    Write-Host ""
+    Write-CLine ""
     Write-Info "Dependency yang perlu dipasang di WSL2:"
     if ($needNode) { Write-Info "  - Node.js 22 LTS + npm (via NodeSource apt repository)" }
     if ($missingApt.Count -gt 0) { Write-Info "  - Paket apt: $($missingApt -join ', ')" }
@@ -281,9 +315,10 @@ if ($needNode -or $missingApt.Count -gt 0) {
             $nodeInstallCmd = "curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt-get install -y nodejs"
             $nodeCode = Invoke-WslCmd -TargetDistro $SelectedDistro -Command $nodeInstallCmd
             if ($nodeCode -eq 0) {
-                $vCheck = Invoke-WslCmd -TargetDistro $SelectedDistro -Command "node -v" -PassThru
-                Write-Ok "Node.js $($vCheck.Output) berhasil dipasang."
-                Add-Summary "Node.js" "OK" $vCheck.Output
+                $vCheck = Invoke-WslCmd -TargetDistro $SelectedDistro -Command 'echo "__EV__$(node -v)"' -PassThru
+                $vText = Get-EvMarker $vCheck.Output
+                Write-Ok "Node.js $vText berhasil dipasang."
+                Add-Summary "Node.js" "OK" $vText
             } else {
                 Write-Err "Instalasi Node.js gagal. Pasang Node.js 20/22 LTS secara manual lalu jalankan ulang installer."
                 Add-Summary "Node.js" "MISSING" "Instalasi gagal"
@@ -320,8 +355,8 @@ function Resolve-WslFolderCheck {
             ConvertTo-BashSingleQuote $candidate
         }
 
-        $chk = Invoke-WslCmd -TargetDistro $SelectedDistro -Command "test -d $expandedExpr && echo OK || echo MISSING" -PassThru
-        if ($chk.Output -eq "OK") {
+        $chk = Invoke-WslCmd -TargetDistro $SelectedDistro -Command "test -d $expandedExpr && echo __EV__OK || echo __EV__MISSING" -PassThru
+        if ((Get-EvMarker $chk.Output) -eq "OK") {
             Write-Ok "$Label ditemukan: $candidate"
             Add-Summary $SummaryKey "OK" $candidate
             return $candidate
@@ -334,7 +369,7 @@ function Resolve-WslFolderCheck {
             return $DefaultPath
         }
 
-        $choice = Read-Host "  Pilih aksi untuk $Label - [I] Input folder lain / [S] Skip (default: S)"
+        $choice = Read-CPrompt "  Pilih aksi untuk $Label - [I] Input folder lain / [S] Skip (default: S)"
         if ([string]::IsNullOrWhiteSpace($choice) -or $choice.Trim().ToLower() -eq "s") {
             Write-Info "$Label dilewati. Anda bisa mengubah path-nya nanti di aplikasi (Settings + Browse)."
             Add-Summary $SummaryKey "SKIP" "Dilewati ($candidate)"
@@ -342,7 +377,7 @@ function Resolve-WslFolderCheck {
         }
 
         if ($choice.Trim().ToLower() -eq "i") {
-            $custom = Read-Host "  Masukkan path folder WSL2 untuk $Label (contoh: ~/sdk/$SummaryKey atau /home/$WslUser/...)"
+            $custom = Read-CPrompt "  Masukkan path folder WSL2 untuk $Label (contoh: ~/sdk/$SummaryKey atau /home/$WslUser/...)"
             $custom = $custom.Trim()
             if (-not (Test-SafePosixPath $custom)) {
                 Write-Err "Format path tidak valid. Hindari spasi/karakter khusus atau '..'."
@@ -387,13 +422,13 @@ if ($SkipBoardCheck) {
         Write-Info "Pengecekan board dilewati. Anda bisa menambah & tes board kapan saja dari UI."
         Add-Summary "Target Board SSH" "SKIP" "Dilewati oleh user"
     } else {
-        $inHost = Read-Host "  IP / Host Milk-V Duo S (default: $BoardHost)"
+        $inHost = Read-CPrompt "  IP / Host Milk-V Duo S (default: $BoardHost)"
         if (-not [string]::IsNullOrWhiteSpace($inHost)) { $BoardHost = $inHost.Trim() }
 
-        $inUser = Read-Host "  SSH User (default: $BoardUser)"
+        $inUser = Read-CPrompt "  SSH User (default: $BoardUser)"
         if (-not [string]::IsNullOrWhiteSpace($inUser)) { $BoardUser = $inUser.Trim() }
 
-        $inPort = Read-Host "  SSH Port (default: $BoardPort)"
+        $inPort = Read-CPrompt "  SSH Port (default: $BoardPort)"
         if (-not [string]::IsNullOrWhiteSpace($inPort) -and $inPort -match '^\d+$') { $BoardPort = $inPort.Trim() }
 
         if ($BoardHost -notmatch '^[a-zA-Z0-9._:-]+$' -or $BoardUser -notmatch '^[a-zA-Z0-9._-]+$') {
@@ -401,8 +436,8 @@ if ($SkipBoardCheck) {
             Add-Summary "Target Board SSH" "SKIP" "Input tidak valid"
         } else {
             # Check ED25519 key in WSL2
-            $keyChk = Invoke-WslCmd -TargetDistro $SelectedDistro -Command 'test -f "$HOME/.ssh/id_ed25519.pub" && echo OK || echo MISSING' -PassThru
-            if ($keyChk.Output -ne "OK") {
+            $keyChk = Invoke-WslCmd -TargetDistro $SelectedDistro -Command 'test -f "$HOME/.ssh/id_ed25519.pub" && echo __EV__OK || echo __EV__MISSING' -PassThru
+            if ((Get-EvMarker $keyChk.Output) -ne "OK") {
                 Write-Warn "SSH key ED25519 belum ditemukan di ~/.ssh/id_ed25519."
                 if (Read-YesNo "Buat SSH key ED25519 baru di WSL2 (tanpa passphrase opsional untuk akses otomatis)?" $false) {
                     Invoke-WslCmd -TargetDistro $SelectedDistro -Command 'mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh" && ssh-keygen -t ed25519 -f "$HOME/.ssh/id_ed25519" -C "edge-vision-wsl2"' | Out-Null
@@ -421,7 +456,7 @@ if ($SkipBoardCheck) {
             } else {
                 Write-Warn "Belum bisa konek passwordless SSH ke ${BoardUser}@${BoardHost}:${BoardPort}."
                 Write-Info "Pastikan board terhubung (USB RNDIS / Ethernet) dan salin SSH key dengan:"
-                Write-Host "    wsl -d $SelectedDistro -- ssh-copy-id -p $BoardPort $BoardUser@$BoardHost" -ForegroundColor DarkYellow
+                Write-CLine "    wsl -d $SelectedDistro -- ssh-copy-id -p $BoardPort $BoardUser@$BoardHost" DarkYellow
                 Add-Summary "Target Board SSH" "WARN" "Belum terhubung (bisa setup nanti)"
             }
         }
@@ -456,9 +491,9 @@ if ($CurrentWslDir.StartsWith("/mnt/")) {
 $qAppDir = ConvertTo-BashSingleQuote $InstallWslDir
 
 # Write .env safely (preserve existing .env unless user confirms)
-$envCheck = Invoke-WslCmd -TargetDistro $SelectedDistro -Command "test -f $qAppDir/.env && echo EXISTS || echo MISSING" -PassThru
+$envCheck = Invoke-WslCmd -TargetDistro $SelectedDistro -Command "test -f $qAppDir/.env && echo __EV__EXISTS || echo __EV__MISSING" -PassThru
 $writeEnv = $true
-if ($envCheck.Output -eq "EXISTS") {
+if ((Get-EvMarker $envCheck.Output) -eq "EXISTS") {
     $writeEnv = Read-YesNo "File .env sudah ada. Timpa konfigurasi path default dengan hasil deteksi?" $false
 }
 
@@ -487,7 +522,7 @@ if ($writeEnv) {
 
 # npm install
 Write-Info "Menjalankan npm install di $InstallWslDir ..."
-$npmCode = Invoke-WslCmd -TargetDistro $SelectedDistro -Command "cd $qAppDir && npm install"
+$npmCode = Invoke-WslCmd -TargetDistro $SelectedDistro -Command "$nodeEnvPrefix; cd $qAppDir && npm install"
 if ($npmCode -ne 0) {
     Write-Err "npm install gagal (exit code $npmCode). Pastikan koneksi internet dan build tools (python3/make/g++) tersedia."
     Add-Summary "npm install" "ERR" "Exit code $npmCode"
@@ -498,7 +533,7 @@ Add-Summary "npm install" "OK" "Selesai"
 
 # Type check (lint)
 Write-Info "Menjalankan pemeriksaan TypeScript (npm run lint)..."
-$lintCode = Invoke-WslCmd -TargetDistro $SelectedDistro -Command "cd $qAppDir && npm run lint"
+$lintCode = Invoke-WslCmd -TargetDistro $SelectedDistro -Command "$nodeEnvPrefix; cd $qAppDir && npm run lint"
 if ($lintCode -eq 0) {
     Write-Ok "TypeScript check lulus tanpa error."
 } else {
@@ -507,7 +542,7 @@ if ($lintCode -eq 0) {
 
 # Production build
 Write-Info "Membangun frontend produksi (npm run build)..."
-$buildCode = Invoke-WslCmd -TargetDistro $SelectedDistro -Command "cd $qAppDir && npm run build"
+$buildCode = Invoke-WslCmd -TargetDistro $SelectedDistro -Command "$nodeEnvPrefix; cd $qAppDir && npm run build"
 if ($buildCode -ne 0) {
     Write-Err "npm run build gagal (exit code $buildCode)."
     Add-Summary "Build App" "ERR" "Exit code $buildCode"
@@ -552,13 +587,13 @@ foreach ($row in $Summary) {
         "WARN" { "Yellow" }
         default { "Red" }
     }
-    Write-Host ("  [{0,-4}] {1,-24} {2}" -f $row.Status, $row.Item, $row.Detail) -ForegroundColor $color
+    Write-CLine ("  [{0,-4}] {1,-24} {2}" -f $row.Status, $row.Item, $row.Detail) $color
 }
 
-Write-Host ""
-Write-Host "  Instalasi selesai! Aplikasi siap dijalankan di: http://localhost:3000" -ForegroundColor Green
-Write-Host "  Untuk menjalankan ulang kapan saja, cukup double-click: start-edge-vision.bat" -ForegroundColor Gray
-Write-Host ""
+Write-CLine ""
+Write-CLine "  Instalasi selesai! Aplikasi siap dijalankan di: http://localhost:3000" Green
+Write-CLine "  Untuk menjalankan ulang kapan saja, cukup double-click: start-edge-vision.bat" Gray
+Write-CLine ""
 
 if (-not $NoStart) {
     if (Read-YesNo "Jalankan Edge Vision Performance Profiler sekarang?" $true) {
