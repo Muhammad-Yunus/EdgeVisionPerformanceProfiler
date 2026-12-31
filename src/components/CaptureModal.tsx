@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { X, Play, Loader2, FolderOpen } from 'lucide-react';
+import { X, Play, Loader2, FolderOpen, Copy, Check } from 'lucide-react';
 import type { TargetRecord, ModelRecord, TraceSessionDetail } from '../../shared/types';
 import { api } from '../lib/api';
 import { FileBrowserModal } from './FileBrowserModal';
@@ -35,12 +35,33 @@ export function CaptureModal({
   const [enablePmu, setEnablePmu] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [copiedError, setCopiedError] = useState(false);
   const [browseField, setBrowseField] = useState<null | 'binaryPath' | 'cvimodelPath'>(null);
+
+  const handleCopyError = async () => {
+    if (!error) return;
+    try {
+      await navigator.clipboard.writeText(error);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = error;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      document.body.removeChild(textarea);
+    }
+    setCopiedError(true);
+    window.setTimeout(() => setCopiedError(false), 1800);
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitting(true);
     setError(null);
+    setCopiedError(false);
     try {
       const extraArgs = extraArgsText
         .trim()
@@ -73,8 +94,8 @@ export function CaptureModal({
       aria-modal="true"
       aria-label="Capture New Trace Session"
     >
-      <div className="w-full max-w-lg rounded-xl bg-[#ECEBE5] border border-[#C2C1B8] shadow-2xl overflow-hidden">
-        <div className="px-5 py-3.5 bg-[#E2E1DA] border-b border-[#C6C5BD] flex items-center justify-between">
+      <div className="w-full max-w-lg max-h-[calc(100vh-2rem)] flex flex-col rounded-xl bg-[#ECEBE5] border border-[#C2C1B8] shadow-2xl overflow-hidden">
+        <div className="px-5 py-3.5 bg-[#E2E1DA] border-b border-[#C6C5BD] flex items-center justify-between shrink-0">
           <div>
             <h2 className="font-display text-[16px] font-semibold text-[#1E201D]">
               Run Live SSH Capture
@@ -92,7 +113,7 @@ export function CaptureModal({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-5 space-y-3.5 text-[12.5px]">
+        <form onSubmit={handleSubmit} className="p-5 space-y-3.5 text-[12.5px] overflow-y-auto min-h-0 flex-1">
           <div className="grid grid-cols-2 gap-3">
             <label className="block space-y-1">
               <span className="font-medium text-[#2E302C]">Target Board</span>
@@ -219,9 +240,36 @@ export function CaptureModal({
           </label>
 
           {error && (
-            <p className="text-[12px] text-[#8B2B23] bg-[#F4E1DF] border border-[#D8B4AF] rounded-md px-3 py-2 break-words">
-              {error}
-            </p>
+            <div
+              role="alert"
+              className="rounded-md bg-[#F4E1DF] border border-[#D8B4AF] overflow-hidden"
+            >
+              <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-[#EDD2CE] border-b border-[#D8B4AF]">
+                <span className="text-[11px] font-semibold text-[#6E2620]">
+                  Capture Error Output
+                </span>
+                <button
+                  type="button"
+                  onClick={handleCopyError}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#F7ECEA] hover:bg-white border border-[#CFA6A0] text-[11px] font-medium text-[#6E2620] cursor-pointer"
+                >
+                  {copiedError ? (
+                    <>
+                      <Check className="w-3 h-3" />
+                      <span>Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3 h-3" />
+                      <span>Copy</span>
+                    </>
+                  )}
+                </button>
+              </div>
+              <pre className="max-h-40 overflow-y-auto px-3 py-2 font-mono text-[11.5px] leading-relaxed text-[#8B2B23] whitespace-pre-wrap break-words m-0 select-text">
+                {error}
+              </pre>
+            </div>
           )}
 
           <div className="pt-2 flex items-center justify-end gap-2">

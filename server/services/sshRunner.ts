@@ -182,30 +182,71 @@ export async function runCaptureSession(opts: {
     `cd ${shellSingleQuote(binDir)} 2>/dev/null || true`,
   ].join('; ');
 
+  const remoteTimeoutSec = 30;
   const binCmd = `${shellSingleQuote(opts.binaryPath)}${args.length ? ' ' + args.join(' ') : ''}`;
 
-  // Capture real monotonic wall-clock timing around the target binary invocation + real kernel telemetry
+  // Capture real monotonic wall-clock timing around the target binary invocation + real kernel telemetry.
+  // Wrap in a BusyBox-safe timeout so continuous vision loops or stalled binaries terminate cleanly
+  // on the board instead of hanging SSH and leaving orphan processes holding camera/TPU/ION resources.
   const remoteCmd = [
     envSetup,
+    'BIN_PID=""',
+    'EV_TIMED_OUT=0',
+    `trap 'if [ -n "$BIN_PID" ]; then kill -INT "$BIN_PID" 2>/dev/null || true; sleep 1; kill -KILL "$BIN_PID" 2>/dev/null || true; fi' HUP INT TERM`,
     'T_START=$(date +%s%N 2>/dev/null || echo 0)',
-    `${binCmd}`,
-    'EXIT_CODE=$?',
+    `if command -v timeout >/dev/null 2>&1 && timeout -s INT 1 true >/dev/null 2>&1; then timeout -s INT ${remoteTimeoutSec} ${binCmd}; EXIT_CODE=$?; if [ "$EXIT_CODE" -eq 124 ] || [ "$EXIT_CODE" -eq 137 ] || [ "$EXIT_CODE" -eq 143 ]; then EV_TIMED_OUT=1; fi; else ${binCmd} & BIN_PID=$!; ELAPSED=0; while [ "$ELAPSED" -lt ${remoteTimeoutSec} ]; do kill -0 "$BIN_PID" 2>/dev/null || break; sleep 1; ELAPSED=$((ELAPSED + 1)); done; if kill -0 "$BIN_PID" 2>/dev/null; then EV_TIMED_OUT=1; kill -INT "$BIN_PID" 2>/dev/null || true; sleep 1; kill -TERM "$BIN_PID" 2>/dev/null || true; sleep 1; kill -KILL "$BIN_PID" 2>/dev/null || true; fi; wait "$BIN_PID" 2>/dev/null; EXIT_CODE=$?; BIN_PID=""; fi`,
     'T_END=$(date +%s%N 2>/dev/null || echo 0)',
     'echo "===EV_META==="',
     'echo "exit_code=$EXIT_CODE"',
+    'echo "timed_out=$EV_TIMED_OUT"',
     'echo "wall_start_ns=$T_START"',
     'echo "wall_end_ns=$T_END"',
     TELEMETRY_SNIPPET,
   ].join('; ');
 
-  const { stdout, stderr } = await runSshCommand(
-    opts.target,
-    remoteCmd,
-    { timeoutMs: 60000, maxBuffer: 4 * 1024 * 1024 }
-  );
+  let stdout = '';
+  let stderr = '';
+  try {
+    const res = await runSshCommand(
+      opts.target,
+      remoteCmd,
+      { timeoutMs: (remoteTimeoutSec + 15) * 1000, maxBuffer: 4 * 1024 * 1024 }
+    );
+    stdout = res.stdout;
+    stderr = res.stderr;
+  } catch (err) {
+    const e = err as {
+      killed?: boolean;
+      signal?: string | null;
+      code?: number | string | null;
+      stdout?: string | Buffer;
+      stderr?: string | Buffer;
+      message?: string;
+    };
+    const outTail = String(e.stdout || '').trim().split('\n').filter(Boolean).slice(-5).join(' | ');
+    const errTail = String(e.stderr || '').trim().split('\n').filter(Boolean).slice(-5).join(' | ');
+    const details = errTail || outTail;
+    if (e.killed || e.signal === 'SIGTERM') {
+      throw new Error(
+        `SSH capture timed out after ${remoteTimeoutSec + 15}s waiting for ${opts.binaryPath}. Pass a frame limit in Extra CLI Args (e.g. --frames 100) or verify the binary does not stall on hardware.${details ? `\nLast output: ${details}` : ''}`
+      );
+    }
+    const cleanMsg = (e.message || 'SSH execution failed').split('\n').filter((l) => !l.startsWith('Command failed:')).join(' | ').trim();
+    throw new Error(
+      `SSH capture failed (code ${e.code ?? 'unknown'})${details ? `: ${details}` : cleanMsg ? `: ${cleanMsg}` : ''}`
+    );
+  }
 
   const sections = splitTelemetrySections(stdout);
   const meta = parseMetaSection(sections.metaRaw);
+  if (meta.timedOut === 1) {
+    const errTail = stderr.trim().split('\n').filter(Boolean).slice(-5).join(' | ');
+    const outTail = sections.beforeMeta.trim().split('\n').filter(Boolean).slice(-5).join(' | ');
+    const details = [errTail, outTail].filter(Boolean).join(' || ');
+    throw new Error(
+      `Remote binary did not exit within ${remoteTimeoutSec}s and was stopped cleanly on the board. If it runs a continuous camera/detection loop, pass a frame limit in Extra CLI Args (e.g. --frames 100) or check if it stalled on hardware.${details ? `\nLast output: ${details}` : ''}`
+    );
+  }
   if (meta.exitCode !== null && meta.exitCode !== 0) {
     const errPreview = (stderr.trim() || sections.beforeMeta.trim()).split('\n').slice(-5).join(' | ');
     throw new Error(
@@ -475,6 +516,7 @@ function parseMetaSection(raw: string) {
   };
   return {
     exitCode: num('exit_code'),
+    timedOut: num('timed_out'),
     wallStartNs: num('wall_start_ns'),
     wallEndNs: num('wall_end_ns'),
   };
