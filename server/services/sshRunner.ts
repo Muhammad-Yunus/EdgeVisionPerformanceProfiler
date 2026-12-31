@@ -159,19 +159,20 @@ export async function runCaptureSession(opts: {
     : '.';
   const libCandidates = Array.from(
     new Set([
+      '/mnt/system/lib',
+      '/mnt/system/usr/lib',
+      '/mnt/system/usr/lib/3rd',
       binDir,
       `${binDir === '/' ? '' : binDir}/lib`,
       `${binDir === '/' ? '' : binDir}/libs`,
       '/mnt/data/lib',
-      '/mnt/system/lib',
-      '/mnt/system/usr/lib',
       '/usr/local/lib',
       '/usr/lib',
       '/lib',
     ])
   );
 
-  // Non-interactive SSH skips /etc/profile; construct LD_LIBRARY_PATH with existing Milk-V SDK/MMF dirs
+  // Non-interactive SSH skips /etc/profile; construct LD_LIBRARY_PATH matching Milk-V Duo S runner.sh
   const envSetup = [
     'EV_LD=""',
     ...libCandidates.map(
@@ -181,28 +182,61 @@ export async function runCaptureSession(opts: {
     'export LD_LIBRARY_PATH="$EV_LD"',
     ...(opts.enablePmu ? ['export TPU_ENABLE_PMU=1'] : []),
     `cd ${shellSingleQuote(binDir)} 2>/dev/null || true`,
+    `if [ -f ${shellSingleQuote(`${binDir === '/' ? '' : binDir}/pinmux_setup.sh`)} ]; then sh ${shellSingleQuote(`${binDir === '/' ? '' : binDir}/pinmux_setup.sh`)} >/dev/null 2>&1 || true; fi`,
   ].join('; ');
 
   const remoteTimeoutSec = Math.max(5, Math.min(180, Math.round(opts.timeoutSec ?? 30)));
   const binCmd = `${shellSingleQuote(opts.binaryPath)}${args.length ? ' ' + args.join(' ') : ''}`;
+  const binBase = opts.binaryPath.includes('/')
+    ? opts.binaryPath.slice(opts.binaryPath.lastIndexOf('/') + 1)
+    : opts.binaryPath;
 
-  // Capture real monotonic wall-clock timing around the target binary invocation + real kernel telemetry.
-  // Use stdbuf -oL -eL when installed so musl/glibc pipes flush each PMU line instead of 4KB block-buffering.
-  // Wrap in a BusyBox-safe timeout so continuous vision loops or stalled binaries terminate cleanly
-  // on the board instead of hanging SSH and leaving orphan processes holding camera/TPU/ION resources.
+  // SG2000-safe lifecycle (aligned with Milk-V Duo S runner.sh):
+  // - Stop any prior instance using SIGUSR1 (VENC-only release) -> SIGKILL; NEVER send SIGTERM/SIGINT
+  //   which triggers double-release hangs on SG2000.
+  // - Capture stdout/stderr to temp files so background children never hold SSH pipes open.
+  // - Detect kernel-stuck processes that survive SIGKILL and report clearly instead of hanging.
   const remoteCmd = [
     envSetup,
-    'BIN_PID=""',
+    `EV_BIN_NAME=${shellSingleQuote(binBase)}`,
+    'EV_OUT="/tmp/.ev_out_$$.log"',
+    'EV_ERR="/tmp/.ev_err_$$.log"',
+    'EV_TO_FLAG="/tmp/.ev_to_$$"',
+    'EV_STUCK=0',
     'EV_TIMED_OUT=0',
+    'BIN_PID=""',
+    'WATCH_PID=""',
+    'rm -f "$EV_OUT" "$EV_ERR" "$EV_TO_FLAG"',
+    // Safely stop existing stray instance of the same binary (SIGUSR1 -> wait 2.5s -> SIGKILL)
+    'if command -v pidof >/dev/null 2>&1; then EV_PREV="$(pidof "$EV_BIN_NAME" 2>/dev/null || true)"; if [ -n "$EV_PREV" ]; then kill -USR1 $EV_PREV 2>/dev/null || true; i=0; while [ "$i" -lt 25 ]; do EV_ALIVE=0; for p in $EV_PREV; do kill -0 "$p" 2>/dev/null && EV_ALIVE=1; done; [ "$EV_ALIVE" -eq 0 ] && break; sleep 0.1 2>/dev/null || { sleep 1; i=$((i + 9)); }; i=$((i + 1)); done; kill -KILL $EV_PREV 2>/dev/null || true; sleep 0.5 2>/dev/null || sleep 1; EV_STILL=""; for p in $EV_PREV; do kill -0 "$p" 2>/dev/null && EV_STILL="$EV_STILL $p"; done; if [ -n "$EV_STILL" ]; then echo "===EV_META==="; echo "exit_code=7"; echo "timed_out=0"; echo "kernel_stuck=1"; echo "stuck_pid=$EV_STILL"; exit 0; fi; fi; fi',
     'EV_RUN=""',
     'command -v stdbuf >/dev/null 2>&1 && EV_RUN="stdbuf -oL -eL"',
-    `trap 'if [ -n "$BIN_PID" ]; then kill -INT "$BIN_PID" 2>/dev/null || true; sleep 1; kill -KILL "$BIN_PID" 2>/dev/null || true; fi' HUP INT TERM`,
+    `trap 'rm -f "$EV_TO_FLAG"; [ -n "$WATCH_PID" ] && kill "$WATCH_PID" 2>/dev/null || true; if [ -n "$BIN_PID" ]; then kill -USR1 "$BIN_PID" 2>/dev/null || true; sleep 1; kill -KILL "$BIN_PID" 2>/dev/null || true; fi' HUP INT TERM`,
     'T_START=$(date +%s%N 2>/dev/null || echo 0)',
-    `if command -v timeout >/dev/null 2>&1 && timeout -s INT 1 true >/dev/null 2>&1; then timeout -s INT ${remoteTimeoutSec} $EV_RUN ${binCmd}; EXIT_CODE=$?; if [ "$EXIT_CODE" -eq 124 ] || [ "$EXIT_CODE" -eq 137 ] || [ "$EXIT_CODE" -eq 143 ]; then EV_TIMED_OUT=1; fi; else $EV_RUN ${binCmd} & BIN_PID=$!; ELAPSED=0; while [ "$ELAPSED" -lt ${remoteTimeoutSec} ]; do kill -0 "$BIN_PID" 2>/dev/null || break; sleep 1; ELAPSED=$((ELAPSED + 1)); done; if kill -0 "$BIN_PID" 2>/dev/null; then EV_TIMED_OUT=1; kill -INT "$BIN_PID" 2>/dev/null || true; sleep 1; kill -TERM "$BIN_PID" 2>/dev/null || true; sleep 1; kill -KILL "$BIN_PID" 2>/dev/null || true; fi; wait "$BIN_PID" 2>/dev/null; EXIT_CODE=$?; BIN_PID=""; fi`,
+    `DUOS_MQTT_HOST="\${DUOS_MQTT_HOST:-127.0.0.1}" DUOS_MQTT_PORT="\${DUOS_MQTT_PORT:-1883}" $EV_RUN ${binCmd} >"$EV_OUT" 2>"$EV_ERR" </dev/null &`,
+    'BIN_PID=$!',
+    `(i=0; while [ "$i" -lt ${remoteTimeoutSec} ]; do kill -0 "$BIN_PID" 2>/dev/null || exit 0; sleep 1; i=$((i + 1)); done; : > "$EV_TO_FLAG"; kill -USR1 "$BIN_PID" 2>/dev/null || true; j=0; while [ "$j" -lt 25 ]; do kill -0 "$BIN_PID" 2>/dev/null || exit 0; sleep 0.1 2>/dev/null || { sleep 1; j=$((j + 9)); }; j=$((j + 1)); done; kill -KILL "$BIN_PID" 2>/dev/null || true) </dev/null >/dev/null 2>&1 &`,
+    'WATCH_PID=$!',
+    // Wait up to remoteTimeoutSec + 5s in case process survives SIGKILL (D-state kernel stuck)
+    'EV_WAIT=0',
+    `EV_MAX_WAIT=$((${remoteTimeoutSec} + 6))`,
+    'while kill -0 "$BIN_PID" 2>/dev/null && [ "$EV_WAIT" -lt "$EV_MAX_WAIT" ]; do sleep 1; EV_WAIT=$((EV_WAIT + 1)); done',
+    'if kill -0 "$BIN_PID" 2>/dev/null; then EV_STUCK=1; EV_TIMED_OUT=1; EXIT_CODE=7; else wait "$BIN_PID" 2>/dev/null; EXIT_CODE=$?; fi',
+    'kill "$WATCH_PID" 2>/dev/null || true',
+    'BIN_PID=""',
+    'WATCH_PID=""',
+    '[ -f "$EV_TO_FLAG" ] && EV_TIMED_OUT=1',
     'T_END=$(date +%s%N 2>/dev/null || echo 0)',
+    'tail -c 262144 "$EV_OUT" 2>/dev/null || true',
+    'echo ""',
+    'echo "===EV_STDERR==="',
+    'tail -c 65536 "$EV_ERR" 2>/dev/null || true',
+    'echo ""',
+    'rm -f "$EV_OUT" "$EV_ERR" "$EV_TO_FLAG"',
     'echo "===EV_META==="',
     'echo "exit_code=$EXIT_CODE"',
     'echo "timed_out=$EV_TIMED_OUT"',
+    'echo "kernel_stuck=$EV_STUCK"',
     'echo "wall_start_ns=$T_START"',
     'echo "wall_end_ns=$T_END"',
     TELEMETRY_SNIPPET,
@@ -243,6 +277,14 @@ export async function runCaptureSession(opts: {
 
   const sections = splitTelemetrySections(stdout);
   const meta = parseMetaSection(sections.metaRaw);
+  const combinedStderr = [stderr.trim(), sections.stderrRaw.trim()].filter(Boolean).join('\n');
+
+  if (meta.kernelStuck === 1) {
+    const pidHint = meta.stuckPid ? ` (pid=${meta.stuckPid})` : '';
+    throw new Error(
+      `${binBase}${pidHint} survived SIGUSR1 and SIGKILL (kernel-stuck on SG2000 / exFAT). Reboot the Milk-V Duo S board and retry.`
+    );
+  }
 
   const wallElapsedMs =
     meta.wallStartNs && meta.wallEndNs && meta.wallEndNs > meta.wallStartNs
@@ -268,18 +310,18 @@ export async function runCaptureSession(opts: {
   const stoppedAfterWindow = meta.timedOut === 1;
 
   if (stoppedAfterWindow && !hasRealCaptureData) {
-    const errTail = stderr.trim().split('\n').filter(Boolean).slice(-15).join('\n');
+    const errTail = combinedStderr.split('\n').filter(Boolean).slice(-15).join('\n');
     const outTail = sections.beforeMeta.trim().split('\n').filter(Boolean).slice(-15).join('\n');
     const detailBlocks = [
       errTail ? `[stderr]\n${errTail}` : '',
       outTail ? `[stdout]\n${outTail}` : '',
     ].filter(Boolean).join('\n\n');
     throw new Error(
-      `Remote binary did not exit within ${remoteTimeoutSec}s and emitted no PMU or [EV_TRACE] telemetry.\nNote: If a previous run was killed with SIGKILL (kill -9), MMF/VENC may hang at init until board reboot, or stdout may be block-buffered without fflush(stdout).\n${detailBlocks ? `\n${detailBlocks}` : ''}`
+      `Remote binary did not exit within ${remoteTimeoutSec}s and emitted no PMU or [EV_TRACE] telemetry.\nNote: Stopped with SIGUSR1 -> SIGKILL (never SIGTERM/SIGINT). Check stderr/stdout below or increase Capture Window (s).\n${detailBlocks ? `\n${detailBlocks}` : ''}`
     );
   }
   if (!stoppedAfterWindow && meta.exitCode !== null && meta.exitCode !== 0) {
-    const errPreview = (stderr.trim() || sections.beforeMeta.trim()).split('\n').filter(Boolean).slice(-15).join('\n');
+    const errPreview = (combinedStderr || sections.beforeMeta.trim()).split('\n').filter(Boolean).slice(-15).join('\n');
     throw new Error(
       `Remote binary exited with code ${meta.exitCode}${errPreview ? `:\n${errPreview}` : ''}`
     );
@@ -451,7 +493,7 @@ export async function runCaptureSession(opts: {
         level: /error|fail|warn/i.test(line) ? ('WARN' as const) : ('INFO' as const),
         message: line,
       })),
-    ...stderr
+    ...combinedStderr
       .split('\n')
       .filter(Boolean)
       .slice(-80)
@@ -504,6 +546,7 @@ export async function runCaptureSession(opts: {
 
 function splitTelemetrySections(stdout: string) {
   const markers = [
+    '===EV_STDERR===',
     '===EV_META===',
     '===TPU_PROFILING===',
     '===ION_SUMMARY===',
@@ -535,6 +578,7 @@ function splitTelemetrySections(stdout: string) {
 
   return {
     beforeMeta: stdout.slice(0, firstMarkerIdx).trim(),
+    stderrRaw: getSection('===EV_STDERR==='),
     metaRaw: getSection('===EV_META==='),
     tpuRaw: getSection('===TPU_PROFILING==='),
     ionRaw: getSection('===ION_SUMMARY==='),
@@ -551,9 +595,12 @@ function parseMetaSection(raw: string) {
     const m = raw.match(new RegExp(`${key}=(-?[0-9]+)`));
     return m ? Number(m[1]) : null;
   };
+  const stuckMatch = raw.match(/stuck_pid=([0-9 ]+)/);
   return {
     exitCode: num('exit_code'),
     timedOut: num('timed_out'),
+    kernelStuck: num('kernel_stuck'),
+    stuckPid: stuckMatch ? stuckMatch[1].trim() : null,
     wallStartNs: num('wall_start_ns'),
     wallEndNs: num('wall_end_ns'),
   };
