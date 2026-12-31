@@ -59,16 +59,29 @@ function Invoke-WslCmd {
         [string]$Command,
         [switch]$PassThru
     )
-    $raw = & wsl.exe -d $TargetDistro -- bash -lc $Command 2>&1
-    $code = $LASTEXITCODE
-    $text = ($raw | Out-String) -replace "`0", ""
-    if ($PassThru) {
-        return [PSCustomObject]@{
-            ExitCode = $code
-            Output   = $text.Trim()
+    $normalized = ($Command -replace "`r`n", "`n")
+    $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($normalized))
+    $tmpFile = "/tmp/.ev_" + [Guid]::NewGuid().ToString("N") + ".sh"
+    $loader = "echo $b64 | base64 -d > $tmpFile && bash -l $tmpFile; rc=`$?; rm -f $tmpFile; exit `$rc"
+
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        if ($PassThru) {
+            $raw = & wsl.exe -d $TargetDistro -- sh -c $loader 2>&1
+            $code = $LASTEXITCODE
+            $text = (($raw | Out-String) -replace "`0", "").Trim()
+            return [PSCustomObject]@{
+                ExitCode = $code
+                Output   = $text
+            }
+        } else {
+            & wsl.exe -d $TargetDistro -- sh -c $loader
+            return $LASTEXITCODE
         }
+    } finally {
+        $ErrorActionPreference = $prevEap
     }
-    return $code
 }
 
 function Convert-WinToWslPath([string]$TargetDistro, [string]$WinPath) {
@@ -119,8 +132,12 @@ if (-not $wslExe) {
     exit 1
 }
 
+$prevEapList = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 $rawList = & wsl.exe -l -q 2>&1
-if ($LASTEXITCODE -ne 0) {
+$listExit = $LASTEXITCODE
+$ErrorActionPreference = $prevEapList
+if ($listExit -ne 0) {
     Write-Err "WSL2 belum aktif atau belum ada distribusi Linux terpasang."
     if (Read-YesNo "Ingin mencoba mengaktifkan/install WSL2 (membutuhkan Administrator)?") {
         Start-Process powershell -Verb RunAs -ArgumentList "-NoExit -Command wsl --install"
@@ -168,17 +185,19 @@ if (-not [string]::IsNullOrWhiteSpace($Distro)) {
 }
 
 # Verify distro is running WSL2 (not stuck/corrupted)
-$wslVerRes = Invoke-WslCmd -TargetDistro $SelectedDistro -Command 'echo "$USER|$HOME|$(uname -r)"' -PassThru
+$wslVerRes = Invoke-WslCmd -TargetDistro $SelectedDistro -Command 'echo "__EV__$USER|$HOME|$(uname -r)"' -PassThru
 if ($wslVerRes.ExitCode -ne 0) {
     Write-Err "Gagal menjalankan perintah di distro '$SelectedDistro'."
     Write-Info $wslVerRes.Output
     exit 1
 }
 
-$wslParts = $wslVerRes.Output.Split('|')
-$WslUser = if ($wslParts.Length -ge 1) { $wslParts[0] } else { "ubuntu" }
-$WslHome = if ($wslParts.Length -ge 2) { $wslParts[1] } else { "/home/$WslUser" }
-$WslKernel = if ($wslParts.Length -ge 3) { $wslParts[2] } else { "unknown" }
+$evMatch = [regex]::Match($wslVerRes.Output, '__EV__([^\r\n]+)')
+$evLine = if ($evMatch.Success) { $evMatch.Groups[1].Value } else { $wslVerRes.Output }
+$wslParts = $evLine.Split('|')
+$WslUser = if ($wslParts.Length -ge 1 -and $wslParts[0]) { $wslParts[0].Trim() } else { "ubuntu" }
+$WslHome = if ($wslParts.Length -ge 2 -and $wslParts[1]) { $wslParts[1].Trim() } else { "/home/$WslUser" }
+$WslKernel = if ($wslParts.Length -ge 3 -and $wslParts[2]) { $wslParts[2].Trim() } else { "unknown" }
 
 Write-Ok "WSL2 aktif: distro='$SelectedDistro', user='$WslUser', home='$WslHome' ($WslKernel)"
 Add-Summary "WSL2 ($SelectedDistro)" "OK" "$WslUser@$WslHome"
@@ -545,6 +564,6 @@ if (-not $NoStart) {
     if (Read-YesNo "Jalankan Edge Vision Performance Profiler sekarang?" $true) {
         Start-Process "http://localhost:3000"
         Write-Info "Menjalankan server (tekan Ctrl+C untuk berhenti)..."
-        & wsl.exe -d $SelectedDistro -- bash -lc "cd $(ConvertTo-BashSingleQuote $InstallWslDir) && NODE_ENV=production npm start"
+        Invoke-WslCmd -TargetDistro $SelectedDistro -Command "cd $qAppDir && NODE_ENV=production npm start" | Out-Null
     }
 }
