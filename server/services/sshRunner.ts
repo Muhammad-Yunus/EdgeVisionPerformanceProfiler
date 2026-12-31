@@ -239,20 +239,6 @@ export async function runCaptureSession(opts: {
 
   const sections = splitTelemetrySections(stdout);
   const meta = parseMetaSection(sections.metaRaw);
-  if (meta.timedOut === 1) {
-    const errTail = stderr.trim().split('\n').filter(Boolean).slice(-5).join(' | ');
-    const outTail = sections.beforeMeta.trim().split('\n').filter(Boolean).slice(-5).join(' | ');
-    const details = [errTail, outTail].filter(Boolean).join(' || ');
-    throw new Error(
-      `Remote binary did not exit within ${remoteTimeoutSec}s and was stopped cleanly on the board. If it runs a continuous camera/detection loop, pass a frame limit in Extra CLI Args (e.g. --frames 100) or check if it stalled on hardware.${details ? `\nLast output: ${details}` : ''}`
-    );
-  }
-  if (meta.exitCode !== null && meta.exitCode !== 0) {
-    const errPreview = (stderr.trim() || sections.beforeMeta.trim()).split('\n').slice(-5).join(' | ');
-    throw new Error(
-      `Remote binary exited with code ${meta.exitCode}${errPreview ? `: ${errPreview}` : ''}`
-    );
-  }
 
   const wallElapsedMs =
     meta.wallStartNs && meta.wallEndNs && meta.wallEndNs > meta.wallStartNs
@@ -264,6 +250,33 @@ export async function runCaptureSession(opts: {
   const vb = parseVbInfo(sections.vbRaw);
   const tempC = parseThermal(sections.thermalRaw);
   const stageMarkers = parseStructuredStageMarkers(sections.beforeMeta);
+
+  const hasRealCaptureData =
+    stageMarkers.spans.length > 0 ||
+    pmu.tpuMs !== null ||
+    pmu.tiuMs !== null ||
+    pmu.tdmaMs !== null ||
+    pmu.tpuFreqMhz !== null ||
+    pmu.tpuCyclesM !== null ||
+    pmu.ddrReadMb !== null ||
+    pmu.avgBwGbps !== null;
+
+  const stoppedAfterWindow = meta.timedOut === 1;
+
+  if (stoppedAfterWindow && !hasRealCaptureData) {
+    const errTail = stderr.trim().split('\n').filter(Boolean).slice(-5).join(' | ');
+    const outTail = sections.beforeMeta.trim().split('\n').filter(Boolean).slice(-5).join(' | ');
+    const details = [errTail, outTail].filter(Boolean).join(' || ');
+    throw new Error(
+      `Remote binary did not exit within ${remoteTimeoutSec}s and emitted no PMU or [EV_TRACE] telemetry. If it runs a continuous loop, pass a frame limit in Extra CLI Args (e.g. --frames 100) or check if it stalled on hardware.${details ? `\nLast output: ${details}` : ''}`
+    );
+  }
+  if (!stoppedAfterWindow && meta.exitCode !== null && meta.exitCode !== 0) {
+    const errPreview = (stderr.trim() || sections.beforeMeta.trim()).split('\n').slice(-5).join(' | ');
+    throw new Error(
+      `Remote binary exited with code ${meta.exitCode}${errPreview ? `: ${errPreview}` : ''}`
+    );
+  }
 
   // Derive strictly truthful aggregate metrics (null when not emitted by target)
   const avgFrameMs =
@@ -302,7 +315,8 @@ export async function runCaptureSession(opts: {
           Source: 'TPU_ENABLE_PMU=1 hardware aggregate',
           Duration: `${tiuMs.toFixed(2)} ms`,
           ...(pmu.tpuFreqMhz ? { Frequency: `${pmu.tpuFreqMhz} MHz` } : {}),
-          ...(pmu.tpuCyclesM ? { Cycles: `${pmu.tpuCyclesM.toFixed(2)}M` } : {}),
+          ...(pmu.tiuCycles !== null ? { Cycles: `${pmu.tiuCycles.toLocaleString()}` } : {}),
+          ...(pmu.tiuActivePct !== null ? { Utilization: `${pmu.tiuActivePct.toFixed(2)}%` } : {}),
         },
       });
     }
@@ -318,8 +332,10 @@ export async function runCaptureSession(opts: {
         details: {
           Source: 'TPU_ENABLE_PMU=1 hardware aggregate',
           Duration: `${tdmaMs.toFixed(2)} ms`,
-          ...(pmu.ddrReadMb !== null ? { DDR_Read: `${pmu.ddrReadMb.toFixed(2)} MB` } : {}),
-          ...(pmu.ddrWriteMb !== null ? { DDR_Write: `${pmu.ddrWriteMb.toFixed(2)} MB` } : {}),
+          ...(pmu.tdmaCycles !== null ? { Cycles: `${pmu.tdmaCycles.toLocaleString()}` } : {}),
+          ...(pmu.tdmaActivePct !== null ? { Utilization: `${pmu.tdmaActivePct.toFixed(2)}%` } : {}),
+          ...(pmu.ddrReadMb !== null ? { Inference_Data: `${pmu.ddrReadMb.toFixed(2)} MB` } : {}),
+          ...(pmu.avgBwGbps !== null ? { Inference_BW: `${pmu.avgBwGbps.toFixed(2)} GB/s` } : {}),
         },
       });
     }
@@ -339,23 +355,27 @@ export async function runCaptureSession(opts: {
 
   const maxSpanEnd = spans.reduce(
     (max, s) => Math.max(max, s.startMs + s.durationMs),
-    avgFrameMs ?? wallElapsedMs ?? 0
+    avgFrameMs ?? tpuMs ?? wallElapsedMs ?? 0
   );
   const durationMs = maxSpanEnd > 0 ? Number((Math.ceil(maxSpanEnd / 5) * 5).toFixed(1)) : 0;
 
   // Build real counter series ONLY from real samples emitted by stdout/proc
-  const counters: CounterPoint[] = stageMarkers.counters;
+  const counters: CounterPoint[] =
+    stageMarkers.counters.length > 0 ? stageMarkers.counters : pmu.counterSamples;
   const totalBytesRead = pmu.ddrReadMb !== null ? Math.round(pmu.ddrReadMb * 1024 * 1024) : null;
   const totalBytesWrite = pmu.ddrWriteMb !== null ? Math.round(pmu.ddrWriteMb * 1024 * 1024) : null;
   const tiuActivePct =
-    tpuMs !== null && tpuMs > 0 && tiuMs !== null
+    pmu.tiuActivePct ??
+    (tpuMs !== null && tpuMs > 0 && tiuMs !== null
       ? Number(((tiuMs / tpuMs) * 100).toFixed(1))
-      : null;
+      : null);
   const tdmaActivePct =
-    tpuMs !== null && tpuMs > 0 && tdmaMs !== null
+    pmu.tdmaActivePct ??
+    (tpuMs !== null && tpuMs > 0 && tdmaMs !== null
       ? Number(((tdmaMs / tpuMs) * 100).toFixed(1))
-      : null;
+      : null);
 
+  const windowSuffix = stoppedAfterWindow ? ` (${remoteTimeoutSec}s bounded capture)` : '';
   const timeline: TimelineData = {
     durationMs,
     tpuWindowStartMs,
@@ -369,9 +389,9 @@ export async function runCaptureSession(opts: {
     flameGraph: stageMarkers.flameGraph,
     instrumentationSource:
       stageMarkers.spans.length > 0
-        ? 'Binary [EV_TRACE] stage timestamps + TPU PMU'
+        ? `Binary [EV_TRACE] stage timestamps + TPU PMU${windowSuffix}`
         : pmu.tpuMs !== null || pmu.tiuMs !== null || pmu.tdmaMs !== null
-          ? 'TPU_ENABLE_PMU=1 hardware aggregate'
+          ? `TPU_ENABLE_PMU=1 hardware aggregate${windowSuffix}`
           : wallElapsedMs !== null
             ? `Wall-clock binary run (${wallElapsedMs.toFixed(1)} ms)`
             : 'Kernel telemetry snapshot',
@@ -404,13 +424,23 @@ export async function runCaptureSession(opts: {
 
   const nowTs = new Date().toISOString().slice(11, 23);
   const logs: LogEntry[] = [
+    ...(stoppedAfterWindow
+      ? [{
+          ts: nowTs,
+          source: 'pmu' as const,
+          level: 'INFO' as const,
+          message: `Bounded ${remoteTimeoutSec}s capture window completed; continuous binary stopped cleanly on board after emitting real PMU metrics.`,
+        }]
+      : []),
     ...sections.beforeMeta
       .split('\n')
       .filter(Boolean)
       .slice(-200)
       .map((line) => ({
         ts: nowTs,
-        source: /\[?PMU\]?|TIU|TDMA|CVI_NN/i.test(line) ? ('pmu' as const) : ('stdout' as const),
+        source: /\[?PMU\]?|TIU|TDMA|CVI_NN|inference|cv181x_tpu_clock|paralellism/i.test(line)
+          ? ('pmu' as const)
+          : ('stdout' as const),
         level: /error|fail|warn/i.test(line) ? ('WARN' as const) : ('INFO' as const),
         message: line,
       })),
@@ -631,36 +661,103 @@ function parseTpuPmu(stdout: string, tpuRaw: string) {
   const combined = `${stdout}\n${tpuRaw}`;
   const matchedLines = combined
     .split('\n')
-    .filter((l) => /TIU|TDMA|CVI_NN|PMU|DDR\s*(?:read|write)|cycles|freq/i.test(l));
+    .filter((l) =>
+      /TIU|TDMA|CVI_NN|PMU|DDR\s*(?:read|write)|cycles|freq|cv181x_tpu_clock|infere?n?ce|parall?ell?ism/i.test(l)
+    );
 
-  const grabMs = (re: RegExp): number | null => {
-    const m = combined.match(re);
-    return m ? Number(m[1]) : null;
-  };
-  const grabNum = (re: RegExp): number | null => {
-    const m = combined.match(re);
-    return m ? Number(m[1].replace(/,/g, '')) : null;
+  // Extract last numeric match so repeated blocks from continuous runs yield the latest real measurement
+  const grabLastNum = (text: string, re: RegExp): number | null => {
+    const flags = re.flags.includes('g') ? re.flags : `${re.flags}g`;
+    const matches = Array.from(text.matchAll(new RegExp(re.source, flags)));
+    if (matches.length === 0) return null;
+    const val = Number(matches[matches.length - 1][1].replace(/,/g, ''));
+    return Number.isFinite(val) ? val : null;
   };
 
-  const tiuMs = grabMs(/TIU[^0-9\n]*([0-9]+(?:\.[0-9]+)?)\s*ms/i);
-  const tdmaMs = grabMs(/TDMA[^0-9\n]*([0-9]+(?:\.[0-9]+)?)\s*ms/i);
-  const tpuMs = grabMs(/(?:CVI_NN_Forward|tpu(?:_time)?|inference)[^0-9\n]*([0-9]+(?:\.[0-9]+)?)\s*ms/i);
-  const totalFrameMs = grabMs(/(?:total_frame|frame_time|avg_frame)[^0-9\n]*([0-9]+(?:\.[0-9]+)?)\s*ms/i);
-  const fps = grabNum(/([0-9]+(?:\.[0-9]+)?)\s*FPS/i);
-  const tpuFreqMhz = grabNum(/(?:TPU\s*(?:Clock|Freq)|freq)[^0-9\n]*([0-9]+)\s*MHz/i);
-  const rawCycles = grabNum(/([0-9,]+(?:\.[0-9]+)?)\s*(M)?\s*cycles/i);
+  // Parse real Sophgo CV181x/SG2000 `inference total info` blocks into real per-inference CounterPoints
+  const cvBlocks = combined.split(/=+\s*inference\s+total\s+info\s*=+/i).slice(1);
+  const counterSamples: CounterPoint[] = [];
+  let cumulativeMs = 0;
+  for (const blk of cvBlocks) {
+    const slice = blk.slice(0, 600);
+    const infMs = grabLastNum(slice, /inference_ms[:\s]+([0-9]+(?:\.[0-9]+)?)\s*ms/i);
+    const tiuPct = grabLastNum(slice, /tiu_exe_percent[:\s]+([0-9]+(?:\.[0-9]+)?)\s*%/i);
+    const tdmaPct = grabLastNum(slice, /tdma_exe_percent[:\s]+([0-9]+(?:\.[0-9]+)?)\s*%/i);
+    const bwMatch = slice.match(/inference_bw[:\s]+([0-9]+(?:\.[0-9]+)?)\s*(GB|MB|KB)\/s/i);
+    const bwGbps = bwMatch ? bwToGbps(Number(bwMatch[1]), bwMatch[2]) : null;
+    if (infMs !== null || tiuPct !== null || tdmaPct !== null || bwGbps !== null) {
+      if (infMs !== null) cumulativeMs = Number((cumulativeMs + infMs).toFixed(2));
+      const peakPct =
+        tiuPct !== null || tdmaPct !== null
+          ? Number(Math.min(100, Math.max(tiuPct ?? 0, tdmaPct ?? 0)).toFixed(1))
+          : null;
+      counterSamples.push({
+        tMs: cumulativeMs || counterSamples.length,
+        tpuUtilPct: peakPct,
+        ionAllocMb: null,
+        ddrBwGbps: bwGbps,
+      });
+    }
+  }
+
+  // Prefer values from the latest Sophgo CV181x block when present, falling back to generic patterns
+  const tiuMs =
+    grabLastNum(combined, /tiu_exe_ms[:\s]+([0-9]+(?:\.[0-9]+)?)\s*ms/i) ??
+    grabLastNum(combined, /TIU[^0-9\n]*([0-9]+(?:\.[0-9]+)?)\s*ms/i);
+  const tdmaMs =
+    grabLastNum(combined, /tdma_exe_ms[:\s]+([0-9]+(?:\.[0-9]+)?)\s*ms/i) ??
+    grabLastNum(combined, /TDMA[^0-9\n]*([0-9]+(?:\.[0-9]+)?)\s*ms/i);
+  const tpuMs =
+    grabLastNum(combined, /inference_ms[:\s]+([0-9]+(?:\.[0-9]+)?)\s*ms/i) ??
+    grabLastNum(combined, /(?:CVI_NN_Forward|tpu(?:_time)?|inference)[^0-9\n]*([0-9]+(?:\.[0-9]+)?)\s*ms/i);
+  const totalFrameMs = grabLastNum(combined, /(?:total_frame|frame_time|avg_frame)[^0-9\n]*([0-9]+(?:\.[0-9]+)?)\s*ms/i);
+  const fps = grabLastNum(combined, /([0-9]+(?:\.[0-9]+)?)\s*FPS/i);
+  const tpuFreqMhz =
+    grabLastNum(combined, /cv181x_tpu_clock[:\s]+([0-9]+)\s*mhz/i) ??
+    grabLastNum(combined, /(?:TPU\s*(?:Clock|Freq)|freq)[^0-9\n]*([0-9]+)\s*MHz/i);
+
+  const cvTiuTick = grabLastNum(combined, /tiu_exe_tick[:\s]+([0-9]+)\s*t?/i);
+  const cvTdmaTick = grabLastNum(combined, /tdma_exe_tick[:\s]+([0-9]+)\s*t?/i);
+  const cvInfTick = grabLastNum(combined, /inference_tick[:\s]+([0-9]+)\s*t?/i);
+  const rawCycles = grabLastNum(combined, /([0-9,]+(?:\.[0-9]+)?)\s*(?:M\s*)?cycles/i);
   const cyclesIsM = /([0-9,]+(?:\.[0-9]+)?)\s*M\s*cycles/i.test(combined);
   const tpuCyclesM =
-    rawCycles !== null
-      ? Number((cyclesIsM || rawCycles < 5000 ? rawCycles : rawCycles / 1_000_000).toFixed(2))
-      : null;
+    cvInfTick !== null
+      ? Number((cvInfTick / 1_000_000).toFixed(2))
+      : rawCycles !== null
+        ? Number((cyclesIsM || rawCycles < 5000 ? rawCycles : rawCycles / 1_000_000).toFixed(2))
+        : null;
 
-  const ddrReadMb = parseBytesToMb(combined, /DDR\s*read(?:\s*bytes)?[^0-9\n]*([0-9,]+(?:\.[0-9]+)?)\s*(MB|KB|B)/i);
-  const ddrWriteMb = parseBytesToMb(combined, /DDR\s*write(?:\s*bytes)?[^0-9\n]*([0-9,]+(?:\.[0-9]+)?)\s*(MB|KB|B)/i);
-  const peakUtilPct = grabNum(/(?:peak\s*util|tpu\s*util(?:ization)?)[^0-9\n]*([0-9]+(?:\.[0-9]+)?)\s*%/i);
-  const peakBwGbps = grabNum(/peak\s*bw[^0-9\n]*([0-9]+(?:\.[0-9]+)?)\s*GB\/s/i);
-  const avgBwGbps = grabNum(/avg(?:\s*ddr)?\s*bw[^0-9\n]*([0-9]+(?:\.[0-9]+)?)\s*GB\/s/i);
-  const triggerFrame = grabNum(/Frame\s*#?(\d+)/i);
+  const tiuActivePct = grabLastNum(combined, /tiu_exe_percent[:\s]+([0-9]+(?:\.[0-9]+)?)\s*%/i);
+  const tdmaActivePct = grabLastNum(combined, /tdma_exe_percent[:\s]+([0-9]+(?:\.[0-9]+)?)\s*%/i);
+  const parallelismPct = grabLastNum(combined, /parall?ell?ism_percent[:\s]+([0-9]+(?:\.[0-9]+)?)\s*%/i);
+
+  // Sophgo prints combined traffic as `inferece_data: 46.57MB` (note runtime typo)
+  const infDataMb = parseLastBytesToMb(combined, /infere?n?ce_data[:\s]+([0-9,]+(?:\.[0-9]+)?)\s*(GB|MB|KB|B)/i);
+  const explicitDdrReadMb = parseLastBytesToMb(combined, /DDR\s*read(?:\s*bytes)?[^0-9\n]*([0-9,]+(?:\.[0-9]+)?)\s*(GB|MB|KB|B)/i);
+  const explicitDdrWriteMb = parseLastBytesToMb(combined, /DDR\s*write(?:\s*bytes)?[^0-9\n]*([0-9,]+(?:\.[0-9]+)?)\s*(GB|MB|KB|B)/i);
+
+  const bwMatches = Array.from(
+    combined.matchAll(/inference_bw[:\s]+([0-9]+(?:\.[0-9]+)?)\s*(GB|MB|KB)\/s/gi)
+  );
+  const cvBwValues = bwMatches.map((m) => bwToGbps(Number(m[1]), m[2])).filter((v): v is number => v !== null);
+  const cvAvgBwGbps =
+    cvBwValues.length > 0
+      ? Number((cvBwValues.reduce((a, b) => a + b, 0) / cvBwValues.length).toFixed(2))
+      : null;
+  const cvPeakBwGbps = cvBwValues.length > 0 ? Math.max(...cvBwValues) : null;
+
+  const peakUtilPct =
+    grabLastNum(combined, /(?:peak\s*util|tpu\s*util(?:ization)?)[^0-9\n]*([0-9]+(?:\.[0-9]+)?)\s*%/i) ??
+    (tiuActivePct !== null || tdmaActivePct !== null
+      ? Number(Math.min(100, Math.max(tiuActivePct ?? 0, tdmaActivePct ?? 0)).toFixed(2))
+      : parallelismPct !== null
+        ? Number(Math.min(100, parallelismPct).toFixed(2))
+        : null);
+
+  const peakBwGbps = grabLastNum(combined, /peak\s*bw[^0-9\n]*([0-9]+(?:\.[0-9]+)?)\s*GB\/s/i) ?? cvPeakBwGbps;
+  const avgBwGbps = grabLastNum(combined, /avg(?:\s*ddr)?\s*bw[^0-9\n]*([0-9]+(?:\.[0-9]+)?)\s*GB\/s/i) ?? cvAvgBwGbps;
+  const triggerFrame = grabLastNum(combined, /Frame\s*#?(\d+)/i);
 
   return {
     tiuMs,
@@ -671,28 +768,48 @@ function parseTpuPmu(stdout: string, tpuRaw: string) {
     tpuFreqMhz: tpuFreqMhz ? Math.round(tpuFreqMhz) : null,
     tpuCyclesM,
     tiuCycles:
-      tpuCyclesM !== null && tiuMs !== null && tdmaMs !== null && tiuMs + tdmaMs > 0
-        ? Math.round(tpuCyclesM * 1_000_000 * (tiuMs / (tiuMs + tdmaMs)))
-        : null,
+      cvTiuTick !== null
+        ? Math.round(cvTiuTick)
+        : tpuCyclesM !== null && tiuMs !== null && tdmaMs !== null && tiuMs + tdmaMs > 0
+          ? Math.round(tpuCyclesM * 1_000_000 * (tiuMs / (tiuMs + tdmaMs)))
+          : null,
     tdmaCycles:
-      tpuCyclesM !== null && tiuMs !== null && tdmaMs !== null && tiuMs + tdmaMs > 0
-        ? Math.round(tpuCyclesM * 1_000_000 * (tdmaMs / (tiuMs + tdmaMs)))
-        : null,
-    ddrReadMb,
-    ddrWriteMb,
+      cvTdmaTick !== null
+        ? Math.round(cvTdmaTick)
+        : tpuCyclesM !== null && tiuMs !== null && tdmaMs !== null && tiuMs + tdmaMs > 0
+          ? Math.round(tpuCyclesM * 1_000_000 * (tdmaMs / (tiuMs + tdmaMs)))
+          : null,
+    tiuActivePct,
+    tdmaActivePct,
+    ddrReadMb: explicitDdrReadMb ?? infDataMb,
+    ddrWriteMb: explicitDdrWriteMb,
     peakUtilPct,
     peakBwGbps,
     avgBwGbps,
     triggerFrame: triggerFrame ? Math.round(triggerFrame) : null,
     matchedLines,
+    counterSamples,
   };
 }
 
-function parseBytesToMb(text: string, re: RegExp): number | null {
-  const m = text.match(re);
-  if (!m) return null;
+function bwToGbps(val: number, unit: string): number | null {
+  if (!Number.isFinite(val)) return null;
+  const u = unit.toUpperCase();
+  if (u === 'GB') return Number(val.toFixed(2));
+  if (u === 'MB') return Number((val / 1024).toFixed(2));
+  if (u === 'KB') return Number((val / (1024 * 1024)).toFixed(4));
+  return null;
+}
+
+function parseLastBytesToMb(text: string, re: RegExp): number | null {
+  const flags = re.flags.includes('g') ? re.flags : `${re.flags}g`;
+  const matches = Array.from(text.matchAll(new RegExp(re.source, flags)));
+  if (matches.length === 0) return null;
+  const m = matches[matches.length - 1];
   const val = Number(m[1].replace(/,/g, ''));
+  if (!Number.isFinite(val)) return null;
   const unit = m[2].toUpperCase();
+  if (unit === 'GB') return Number((val * 1024).toFixed(2));
   if (unit === 'MB') return Number(val.toFixed(2));
   if (unit === 'KB') return Number((val / 1024).toFixed(2));
   return Number((val / (1024 * 1024)).toFixed(2));

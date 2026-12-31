@@ -17,10 +17,14 @@ export function TpuPmuCountersView({
   onSelectSession,
 }: TpuPmuCountersViewProps) {
   const c = session.countersDetail;
-  const hasDdr = session.ddrReadMb !== null && session.ddrWriteMb !== null;
-  const totalDdrMb = hasDdr ? (session.ddrReadMb ?? 0) + (session.ddrWriteMb ?? 0) : null;
+  const hasSplitDdr = session.ddrReadMb !== null && session.ddrWriteMb !== null;
+  const hasCombinedDdr = !hasSplitDdr && (session.ddrReadMb !== null || session.ddrWriteMb !== null);
+  const totalDdrMb =
+    hasSplitDdr || hasCombinedDdr
+      ? (session.ddrReadMb ?? 0) + (session.ddrWriteMb ?? 0)
+      : null;
   const readSharePct =
-    totalDdrMb !== null && totalDdrMb > 0
+    hasSplitDdr && totalDdrMb !== null && totalDdrMb > 0
       ? ((session.ddrReadMb ?? 0) / totalDdrMb) * 100
       : null;
 
@@ -59,6 +63,9 @@ export function TpuPmuCountersView({
             </h3>
             <span className="font-mono text-[12px] font-semibold text-[#1E201D] tabular-nums">
               {session.tpuMs !== null ? `${session.tpuMs.toFixed(2)} ms total` : '—'}
+              {hasTiuTdmaPct && (c.tiuActivePct ?? 0) + (c.tdmaActivePct ?? 0) > 100.5
+                ? ` · ${((c.tiuActivePct ?? 0) + (c.tdmaActivePct ?? 0)).toFixed(1)}% overlap`
+                : ''}
             </span>
           </div>
 
@@ -126,6 +133,14 @@ export function TpuPmuCountersView({
                 Write {fmt(session.ddrWriteMb, 1, ' MB')}
               </div>
             </div>
+          ) : hasCombinedDdr && totalDdrMb !== null ? (
+            <div className="h-8 w-full flex rounded-[4px] overflow-hidden border border-[#B0B2A8]">
+              <div
+                className="bg-[#94A6B8] flex items-center justify-center font-mono text-[11px] font-semibold text-white tabular-nums truncate px-2 w-full"
+              >
+                Combined Traffic {totalDdrMb.toFixed(2)} MB (R/W split not reported)
+              </div>
+            </div>
           ) : (
             <div className="h-8 w-full flex items-center justify-center rounded-[4px] border border-dashed border-[#B0B2A8] bg-[#E3E2DB] text-[11.5px] text-[#5B5D58]">
               DDR Read/Write byte counters not reported by target
@@ -177,7 +192,11 @@ export function TpuPmuCountersView({
                 const sDdr =
                   s.ddrReadMb !== null && s.ddrWriteMb !== null
                     ? `${(s.ddrReadMb + s.ddrWriteMb).toFixed(1)} MB`
-                    : '—';
+                    : s.ddrReadMb !== null
+                      ? `${s.ddrReadMb.toFixed(1)} MB`
+                      : s.ddrWriteMb !== null
+                        ? `${s.ddrWriteMb.toFixed(1)} MB`
+                        : '—';
                 return (
                   <tr
                     key={s.id}
