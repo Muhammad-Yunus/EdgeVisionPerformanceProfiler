@@ -1,0 +1,32 @@
+# EdgeVisionPerformanceProfiler Native Launcher
+
+Native Windows launcher for the local EdgeVisionPerformanceProfiler web app.
+
+## What it does
+- Starts the bundled local server (`server.cjs`) on `http://localhost:3007` (default)
+- Waits for `/api/health` to respond
+- Opens the app in Edge/Chrome app mode with a per-app browser profile (unique folder name so each app gets its own taskbar button and icon)
+- On Edge, tints the window frame to the generated theme color (`native/theme/`, from
+  `meta[name="theme-color"]`, a CSS theme variable in `src/**/*.css`, the dominant saturated color in `src`, or `--accent` at generate time;
+  Chrome `--app` ignores themes)
+- Sits in the system tray (Open / Exit)
+- Shuts down the server when the app window closes or Exit is chosen
+
+## Build
+From the repo root:
+
+```powershell
+npm run build
+node native/build.mjs
+```
+
+Outputs in `native/`:
+- `server.cjs` (bundled production server)
+- `icon.png`, `EdgeVisionPerformanceProfiler.ico`
+- `EdgeVisionPerformanceProfilerStudio.exe`
+
+## Notes
+- Requires Node.js installed (`node.exe` in PATH) to run the server.
+- The launcher expects `dist/` next to the executable (or in the parent folder when running from `native/`).
+- Default port is `3007`. Override with `EDGEVISIONPERFORMANCEPROFILER_PORT` or `PORT` env var.
+- Runtime project data is stored in the app's normal working-directory location.

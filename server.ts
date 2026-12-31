@@ -18,7 +18,10 @@ async function start() {
     process.env.EDGEVISIONPERFORMANCEPROFILER_PORT || process.env.PORT || 3000
   );
   const host = process.env.HOST || '0.0.0.0';
-  const distDir = path.resolve(import.meta.dirname, 'dist');
+  // Anchor static assets on cwd, not import.meta.dirname: the natify bundle is
+  // flat CJS where import.meta only carries `url`, so `dirname` is undefined.
+  // The launcher guarantees cwd = app root (FindRoot anchors on package.json).
+  const distDir = path.resolve(process.cwd(), 'dist');
   const isProd =
     process.env.NODE_ENV === 'production' &&
     fs.existsSync(path.join(distDir, 'index.html'));

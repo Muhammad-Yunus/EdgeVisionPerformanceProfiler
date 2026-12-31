@@ -2,7 +2,15 @@ node_modules/
 build/
 dist/
 coverage/
+data/
 .DS_Store
 *.log
 .env*
 !.env.example
+native/icon.png
+native/EdgeVisionPerformanceProfiler.ico
+native/server.cjs
+native/EdgeVisionPerformanceProfilerStudio.exe
+native/.icon-profile/
+native/EdgeVisionPerformanceProfiler-profile/
+native/dist

@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "EdgeVisionPerformanceProfiler Theme",
+  "version": "1.0",
+  "theme": {
+    "colors": {
+      "frame": [
+        199,
+        242,
+        51
+      ],
+      "frame_inactive": [
+        199,
+        242,
+        51
+      ],
+      "tab_text": [
+        17,
+        17,
+        17
+      ],
+      "tab_background_text": [
+        17,
+        17,
+        17
+      ]
+    }
+  }
+}

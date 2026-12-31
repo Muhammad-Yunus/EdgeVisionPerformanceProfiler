@@ -1,0 +1,648 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Net.Http;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+
+internal static class Launcher
+{
+    private static Mutex singleInstance;
+    private static EventWaitHandle exitEvent;
+    private static Process server;
+    private static NotifyIcon tray;
+    private static Process browserProcess;
+    private static bool browserMode;
+    private static bool browserWindowSeen;
+    private static int browserMisses;
+    private static int browserLookupMisses;
+    private static bool windowFallback;
+    private static bool windowFallbackWarned;
+    private static bool windowFallbackSeen;
+    private static int windowFallbackMisses;
+    private static IntPtr trackedWindow;
+    private static readonly Queue<string> outputTail = new Queue<string>();
+    private static readonly int Port = GetPort();
+    private static readonly string Url = "http://localhost:" + Port;
+    private const string AppName = "EdgeVisionPerformanceProfiler";
+    private const string WindowTitle = "Edge Vision — Performance Profiler";
+    private static readonly bool ThemeEnabled = true;
+    private static readonly string ExitEventName = @"Local\EdgeVisionPerformanceProfiler_Exit_" + GetId();
+    private static readonly string MutexName = @"Local\EdgeVisionPerformanceProfiler_Native_" + GetId();
+
+    private static string GetId()
+    {
+        string exe = Application.ExecutablePath;
+        uint hash = 2166136261;
+        foreach (char c in exe.ToLowerInvariant())
+        {
+            hash ^= c;
+            hash *= 16777619;
+        }
+        return hash.ToString("X8");
+    }
+
+    private static string FindRoot(string exeDir)
+    {
+        // Anchor the app root on package.json, not on dist/index.html.
+        // build.mjs turns native/dist into a junction to ../dist, so a bare
+        // "dist/index.html" test would match *inside* native/ and make the
+        // server's cwd resolve to native/ instead of the repo root. natify
+        // projects always have a package.json at the real root.
+        string current = exeDir;
+        for (int i = 0; i < 4 && !string.IsNullOrEmpty(current); i++)
+        {
+            if (File.Exists(Path.Combine(current, "package.json")))
+            {
+                return current;
+            }
+            current = Directory.GetParent(current) != null ? Directory.GetParent(current).FullName : null;
+        }
+        return Directory.GetParent(exeDir) != null ? Directory.GetParent(exeDir).FullName : exeDir;
+    }
+
+    private static int GetPort()
+    {
+        string env = Environment.GetEnvironmentVariable("EDGEVISIONPERFORMANCEPROFILER_PORT");
+        int p;
+        if (!string.IsNullOrEmpty(env) && int.TryParse(env, out p) && p > 0 && p < 65536) return p;
+        env = Environment.GetEnvironmentVariable("PORT");
+        if (!string.IsNullOrEmpty(env) && int.TryParse(env, out p) && p > 0 && p < 65536) return p;
+        return 3007;
+    }
+
+    [STAThread]
+    private static void Main(string[] args)
+    {
+        if (args.Length > 0 && args[0] == "--shutdown")
+        {
+            try
+            {
+                using (EventWaitHandle handle = EventWaitHandle.OpenExisting(ExitEventName))
+                {
+                    handle.Set();
+                }
+            }
+            catch
+            {
+            }
+            return;
+        }
+
+        bool createdNew;
+        singleInstance = new Mutex(true, MutexName, out createdNew);
+        if (!createdNew)
+        {
+            MessageBox.Show(AppName + " is already running.", AppName, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        string exeDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
+        string root = FindRoot(exeDir);
+        string script = Path.Combine(exeDir, "server.cjs");
+
+        if (!File.Exists(script) || !Directory.Exists(Path.Combine(root, "dist")))
+        {
+            MessageBox.Show("Server bundle or dist folder is missing.", AppName, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
+
+        try
+        {
+            StartServer(script, root);
+            if (!WaitForHealth())
+            {
+                StopServer();
+                MessageBox.Show("Server failed to start.\n\n" + string.Join("\n", outputTail.ToArray()), AppName, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+
+            Application.EnableVisualStyles();
+            SetupTray();
+            SetupExitWatcher();
+            OpenBrowser();
+            EnsureBrowserProcess();
+            using (Form host = new Form())
+            {
+                host.ShowInTaskbar = false;
+                host.WindowState = FormWindowState.Minimized;
+                host.Load += delegate(object sender, EventArgs e) { host.Hide(); };
+                Application.Run(host);
+            }
+        }
+        finally
+        {
+            if (tray != null)
+            {
+                tray.Visible = false;
+                tray.Dispose();
+            }
+            StopServer();
+            if (exitEvent != null)
+            {
+                exitEvent.Close();
+            }
+            singleInstance.ReleaseMutex();
+        }
+    }
+
+    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int command);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int maxCount);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+    private static string logPath;
+    private static string lastLookupError;
+
+    private static void LogLauncher(string text)
+    {
+        lastLookupError = text;
+        try
+        {
+            if (logPath == null)
+            {
+                logPath = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "launcher.log");
+            }
+            File.AppendAllText(logPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + text + Environment.NewLine);
+        }
+        catch
+        {
+        }
+    }
+
+    private static Process FindBrowserProcess()
+    {
+        try
+        {
+            using (System.Management.ManagementObjectSearcher searcher = new System.Management.ManagementObjectSearcher(
+                "SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name = 'msedge.exe' OR Name = 'chrome.exe'"))
+            {
+                foreach (System.Management.ManagementObject item in searcher.Get())
+                {
+                    string commandLine = Convert.ToString(item["CommandLine"]) ?? string.Empty;
+                    if (commandLine.IndexOf("--type=", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        continue;
+                    }
+                    if (commandLine.IndexOf("--app=" + Url, StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        continue;
+                    }
+                    int pid = Convert.ToInt32(item["ProcessId"]);
+                    return Process.GetProcessById(pid);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LogLauncher("[natify] browser process lookup failed: " + ex.Message);
+        }
+        return null;
+    }
+
+    private static bool EnsureBrowserProcess()
+    {
+        try
+        {
+            if (browserProcess != null && !browserProcess.HasExited)
+            {
+                return true;
+            }
+        }
+        catch
+        {
+        }
+        browserProcess = FindBrowserProcess();
+        return browserProcess != null;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hWnd, StringBuilder text, int maxCount);
+
+    private static readonly string[] TitleKeywords = BuildTitleKeywords();
+
+    private static string[] BuildTitleKeywords()
+    {
+        List<string> list = new List<string>();
+        string[] sources = new string[] { WindowTitle, AppName };
+        foreach (string source in sources)
+        {
+            string normalized = NormalizeTitle(source);
+            if (normalized.Length >= 4)
+            {
+                list.Add(normalized);
+            }
+            int cut = normalized.IndexOf(' ');
+            if (cut > 0)
+            {
+                string head = normalized.Substring(0, cut);
+                if (head.Length >= 4)
+                {
+                    list.Add(head);
+                }
+            }
+        }
+        return list.ToArray();
+    }
+
+    private static string NormalizeTitle(string s)
+    {
+        if (string.IsNullOrEmpty(s))
+        {
+            return string.Empty;
+        }
+        s = s.Replace("\u2014", " ").Replace("\u2013", " ").Replace("\u2010", " ").Replace("\u2011", " ").Replace("-", " ");
+        s = System.Text.RegularExpressions.Regex.Replace(s, "\\s+", " ");
+        return s.Trim();
+    }
+
+    private static bool AppWindowExists()
+    {
+        if (trackedWindow != IntPtr.Zero)
+        {
+            if (IsWindow(trackedWindow) && IsWindowVisible(trackedWindow))
+            {
+                return true;
+            }
+            trackedWindow = IntPtr.Zero;
+        }
+        int browserPid = 0;
+        try
+        {
+            if (browserProcess != null && !browserProcess.HasExited)
+            {
+                browserPid = browserProcess.Id;
+            }
+        }
+        catch
+        {
+        }
+        IntPtr found = IntPtr.Zero;
+        EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+        {
+            if (IsWindowVisible(hWnd))
+            {
+                StringBuilder title = new StringBuilder(256);
+                GetWindowText(hWnd, title, title.Capacity);
+                StringBuilder cls = new StringBuilder(128);
+                GetClassName(hWnd, cls, cls.Capacity);
+                if (!cls.ToString().StartsWith("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+                string t = title.ToString();
+                string tn = NormalizeTitle(t);
+                bool match = t.IndexOf(WindowTitle, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                             tn.IndexOf(NormalizeTitle(WindowTitle), StringComparison.OrdinalIgnoreCase) >= 0;
+                if (!match)
+                {
+                    foreach (string keyword in TitleKeywords)
+                    {
+                        if (keyword.Length > 0 && tn.IndexOf(keyword, StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            match = true;
+                            break;
+                        }
+                    }
+                }
+                if (!match && browserPid > 0)
+                {
+                    uint owner;
+                    GetWindowThreadProcessId(hWnd, out owner);
+                    if ((int)owner == browserPid)
+                    {
+                        match = true;
+                    }
+                }
+                if (match)
+                {
+                    found = hWnd;
+                    return false;
+                }
+            }
+            return true;
+        }, IntPtr.Zero);
+        if (found != IntPtr.Zero)
+        {
+            trackedWindow = found;
+            return true;
+        }
+        return false;
+    }
+
+    private static void NoteWindowTrackingUnavailable()
+    {
+        if (windowFallbackWarned)
+        {
+            return;
+        }
+        windowFallbackWarned = true;
+        try
+        {
+            if (tray != null)
+            {
+                tray.BalloonTipTitle = AppName;
+                string detail = string.IsNullOrEmpty(lastLookupError) ? string.Empty : " (" + lastLookupError + ")";
+                tray.BalloonTipText = "Window tracking failed" + detail + "; using window-title fallback. Details: " + (logPath ?? "launcher.log");
+                tray.ShowBalloonTip(4000);
+                tray.Text = AppName + " (window tracking fallback)";
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static void BringBrowserToFront()
+    {
+        try
+        {
+            int pid = browserProcess.Id;
+            EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+            {
+                if (!IsWindowVisible(hWnd))
+                {
+                    return true;
+                }
+                uint owner;
+                GetWindowThreadProcessId(hWnd, out owner);
+                if ((int)owner != pid)
+                {
+                    return true;
+                }
+                StringBuilder title = new StringBuilder(256);
+                GetWindowText(hWnd, title, title.Capacity);
+                if (title.Length > 0)
+                {
+                    ShowWindow(hWnd, 9);
+                    SetForegroundWindow(hWnd);
+                }
+                return true;
+            }, IntPtr.Zero);
+        }
+        catch
+        {
+        }
+    }
+
+    private static void OpenBrowserWindow()
+    {
+        if (browserMode && (EnsureBrowserProcess() || (windowFallback && AppWindowExists())))
+        {
+            BringBrowserToFront();
+            return;
+        }
+        OpenBrowser();
+        browserMode = true;
+        browserWindowSeen = false;
+        browserMisses = 0;
+        browserLookupMisses = 0;
+        windowFallback = false;
+        windowFallbackSeen = false;
+        windowFallbackMisses = 0;
+        EnsureBrowserProcess();
+    }
+
+    private static void SetupExitWatcher()
+    {
+        exitEvent = new EventWaitHandle(false, EventResetMode.ManualReset, ExitEventName);
+        System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+        timer.Interval = 300;
+        timer.Tick += delegate(object sender, EventArgs e)
+        {
+            if (exitEvent.WaitOne(0))
+            {
+                timer.Stop();
+                Application.Exit();
+                return;
+            }
+            if (browserMode)
+            {
+                if (!windowFallback)
+                {
+                    if (EnsureBrowserProcess())
+                    {
+                        browserWindowSeen = true;
+                        browserMisses = 0;
+                        browserLookupMisses = 0;
+                    }
+                    else if (!browserWindowSeen)
+                    {
+                        browserLookupMisses++;
+                        if (browserLookupMisses >= 10)
+                        {
+                            windowFallback = true;
+                            NoteWindowTrackingUnavailable();
+                        }
+                    }
+                    else
+                    {
+                        browserMisses++;
+                        if (browserMisses >= 3)
+                        {
+                            timer.Stop();
+                            Application.Exit();
+                        }
+                    }
+                }
+                else
+                {
+                    if (AppWindowExists())
+                    {
+                        windowFallbackSeen = true;
+                        windowFallbackMisses = 0;
+                    }
+                    else if (windowFallbackSeen)
+                    {
+                        windowFallbackMisses++;
+                        if (windowFallbackMisses >= 3)
+                        {
+                            timer.Stop();
+                            Application.Exit();
+                        }
+                    }
+                }
+            }
+        };
+        timer.Start();
+    }
+
+    private static void StartServer(string script, string root)
+    {
+        server = new Process();
+        string nodeExe = "C:/nvm4w/nodejs/node.EXE";
+        server.StartInfo.FileName = (!string.IsNullOrEmpty(nodeExe) && File.Exists(nodeExe)) ? nodeExe : "node.exe";
+        server.StartInfo.Arguments = "\"" + script + "\"";
+        server.StartInfo.WorkingDirectory = root;
+        server.StartInfo.UseShellExecute = false;
+        server.StartInfo.CreateNoWindow = true;
+        server.StartInfo.RedirectStandardOutput = true;
+        server.StartInfo.RedirectStandardError = true;
+        server.StartInfo.EnvironmentVariables["PORT"] = Port.ToString();
+        server.OutputDataReceived += OnOutput;
+        server.ErrorDataReceived += OnOutput;
+        server.Start();
+        server.BeginOutputReadLine();
+        server.BeginErrorReadLine();
+    }
+
+    private static void OnOutput(object sender, DataReceivedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(e.Data))
+        {
+            return;
+        }
+        lock (outputTail)
+        {
+            outputTail.Enqueue(e.Data);
+            while (outputTail.Count > 20)
+            {
+                outputTail.Dequeue();
+            }
+        }
+    }
+
+    private static bool WaitForHealth()
+    {
+        using (HttpClient client = new HttpClient())
+        {
+            client.Timeout = TimeSpan.FromSeconds(1);
+            for (int i = 0; i < 60; i++)
+            {
+                if (server.HasExited)
+                {
+                    return false;
+                }
+                try
+                {
+                    HttpResponseMessage response = client.GetAsync("http://127.0.0.1:" + Port + "/api/health").Result;
+                    if ((int)response.StatusCode == 200)
+                    {
+                        return true;
+                    }
+                }
+                catch
+                {
+                }
+                Thread.Sleep(250);
+            }
+        }
+        return false;
+    }
+
+    private static void OpenBrowser()
+    {
+        string edge = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Microsoft", "Edge", "Application", "msedge.exe");
+        if (!File.Exists(edge))
+        {
+            edge = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Microsoft", "Edge", "Application", "msedge.exe");
+        }
+        string chrome = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Google", "Chrome", "Application", "chrome.exe");
+
+        string browser = File.Exists(edge) ? edge : (File.Exists(chrome) ? chrome : null);
+        if (browser == null)
+        {
+            Process.Start(Url);
+            browserMode = true;
+            browserWindowSeen = true;
+            windowFallback = true;
+            LogLauncher("[natify] Edge/Chrome not found; opened default browser, using window-title fallback");
+            return;
+        }
+
+        string appFolder = Path.GetFileNameWithoutExtension(Application.ExecutablePath);
+        string profileDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), appFolder, appFolder + "-profile");
+        Directory.CreateDirectory(profileDir);
+
+        string themeDir = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "theme");
+
+        ProcessStartInfo start = new ProcessStartInfo(browser);
+        string args = "--app=" + Url + " --window-size=1440,900 --user-data-dir=\"" + profileDir + "\"";
+        if (ThemeEnabled && File.Exists(Path.Combine(themeDir, "manifest.json")) && browser.EndsWith("msedge.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            args += " --load-extension=\"" + themeDir + "\"";
+        }
+        start.Arguments = args;
+        start.UseShellExecute = false;
+        browserProcess = Process.Start(start);
+        browserMode = true;
+        browserWindowSeen = false;
+        browserMisses = 0;
+    }
+
+    private static void SetupTray()
+    {
+        tray = new NotifyIcon();
+        using (Stream iconStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("EdgeVisionPerformanceProfiler.LauncherIcon"))
+        {
+            tray.Icon = iconStream != null ? new Icon(iconStream) : SystemIcons.Application;
+        }
+        tray.Text = AppName;
+        tray.Visible = true;
+
+        ContextMenu menu = new ContextMenu();
+        menu.MenuItems.Add("Open " + AppName, delegate(object sender, EventArgs e) { OpenBrowserWindow(); });
+        menu.MenuItems.Add("Exit", delegate(object sender, EventArgs e) { Application.Exit(); });
+        tray.ContextMenu = menu;
+        tray.DoubleClick += delegate(object sender, EventArgs e) { OpenBrowserWindow(); };
+    }
+
+    private static void KillPort(int port)
+    {
+        try
+        {
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = "powershell.exe";
+            psi.Arguments = "-NoProfile -Command \"$pids = Get-NetTCPConnection -LocalPort " + port + " -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique; foreach ($procId in $pids) { if ($procId -gt 0) { taskkill /F /T /PID $procId 2>$null } }\"";
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            Process p = Process.Start(psi);
+            if (p != null)
+            {
+                p.WaitForExit(5000);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static void StopServer()
+    {
+        try
+        {
+            if (server != null && !server.HasExited)
+            {
+                server.Kill();
+                server.WaitForExit(3000);
+            }
+        }
+        catch
+        {
+        }
+        KillPort(Port);
+    }
+}

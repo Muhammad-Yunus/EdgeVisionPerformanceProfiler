@@ -10,7 +10,8 @@
     "db:push": "drizzle-kit push --force",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "build:native": "vite build && node native/build.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
