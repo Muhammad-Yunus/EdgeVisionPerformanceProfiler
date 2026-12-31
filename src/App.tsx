@@ -370,11 +370,9 @@ export default function App() {
   };
 
   return (
-    <div className="h-screen w-screen overflow-hidden bg-[#2B2D2A] p-1 box-border">
-      {/* Layer 1: Thin uniform neon lime-green outer border */}
-      <div className="w-full h-full rounded-[20px] border-[4px] border-[#C7F233] overflow-hidden bg-[#6E716F] shadow-[0_12px_36px_rgba(0,0,0,0.45)]">
-        {/* Layer 2: Unified medium-gray shell wrapping LEFT, RIGHT, TOP, and BOTTOM of entire workspace */}
-        <div className="relative w-full h-full rounded-[16px] bg-[#6E716F] p-[12px] flex flex-col box-border overflow-hidden">
+    <div className="h-screen w-screen overflow-hidden bg-[#C7F233] p-[4px] box-border">
+      {/* Layer 1: Unified medium-gray shell framed flush inside full lime-green edge */}
+      <div className="relative w-full h-full rounded-[16px] bg-[#6E716F] p-[12px] flex flex-col box-border overflow-hidden">
           {/* Circular white SoC/chip button positioned in gray shell at top: 16px, left: 16px */}
           <button
             type="button"
@@ -418,7 +416,6 @@ export default function App() {
             {renderMainContent()}
           </main>
         </div>
-      </div>
 
       {/* Subtle transient notification toast */}
       {toast && (
