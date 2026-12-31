@@ -1,12 +1,12 @@
 {
-  "name": "react-example",
+  "name": "edge-vision-performance-profiler",
   "private": true,
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "tsx server/index.ts",
+    "dev": "tsx server.ts",
     "build": "vite build",
-    "start": "tsx server/index.ts",
+    "start": "tsx server.ts",
     "db:push": "drizzle-kit push --force",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",

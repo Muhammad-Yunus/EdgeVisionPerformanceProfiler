@@ -100,6 +100,16 @@ function loadSessionDetail(sessionId: number): TraceSessionDetail | null {
   };
 }
 
+// --- Lightweight Health Check (used by Natify & uptime probes) ---
+app.get('/api/health', (_req, res) => {
+  res.status(200).json({
+    ok: true,
+    status: 'ok',
+    app: 'EdgeVisionPerformanceProfiler',
+    timestamp: new Date().toISOString(),
+  });
+});
+
 // --- Real Environment & Hardware Status ---
 app.get('/api/status', async (_req, res) => {
   try {
@@ -596,8 +606,12 @@ app.post('/api/capture', async (req, res) => {
 });
 
 async function start() {
-  const port = Number(process.env.PORT || 3000);
-  const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(path.resolve('dist/index.html'));
+  const port = Number(
+    process.env.EDGEVISIONPERFORMANCEPROFILER_PORT || process.env.PORT || 3000
+  );
+  const host = process.env.HOST || '0.0.0.0';
+  const distDir = path.resolve(import.meta.dirname, '..', 'dist');
+  const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(path.join(distDir, 'index.html'));
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
@@ -607,14 +621,13 @@ async function start() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve('dist');
     app.use(express.static(distDir));
     app.get(/^(?!\/api).*/, (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 
-  app.listen(port, '0.0.0.0', () => {
+  app.listen(port, host, () => {
     console.log(`Edge Vision — Performance Profiler running on http://localhost:${port}`);
   });
 }
