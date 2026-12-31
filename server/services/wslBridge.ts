@@ -79,9 +79,8 @@ export function buildSshArgs(
 }
 
 /**
- * Runs an SSH command against the Milk-V Duo S board.
- * On Windows, spawns WSL2 so the user's WSL2 openssh-client and ~/.ssh/id_ed25519 key are used.
- * On Linux/macOS, calls the native ssh binary directly.
+ * Runs an SSH command directly from the host OS (Windows native OpenSSH Client using
+ * %USERPROFILE%\.ssh\id_ed25519, or native ssh on Linux/macOS) — never inside WSL2.
  */
 export async function runSshCommand(
   target: Pick<TargetRecord, 'sshHost' | 'sshUser' | 'sshPort'>,
@@ -90,22 +89,12 @@ export async function runSshCommand(
 ): Promise<{ stdout: string; stderr: string }> {
   const timeoutMs = opts?.timeoutMs ?? 12000;
   const maxBuffer = opts?.maxBuffer ?? 2 * 1024 * 1024;
+  const sshBin = isWindowsHost() ? 'ssh.exe' : 'ssh';
 
-  if (isWindowsHost()) {
-    const dest = `${target.sshUser}@${target.sshHost}`;
-    const wslScript = [
-      'ssh -o BatchMode=yes -o ConnectTimeout=4 -o StrictHostKeyChecking=accept-new',
-      `-p ${shellSingleQuote(String(target.sshPort))}`,
-      '--',
-      shellSingleQuote(dest),
-      shellSingleQuote(remoteCmd),
-    ].join(' ');
-    return runInWsl(wslScript, { timeoutMs: timeoutMs + 3000, maxBuffer });
-  }
-
-  const { stdout, stderr } = await execFileAsync('ssh', buildSshArgs(target, remoteCmd), {
+  const { stdout, stderr } = await execFileAsync(sshBin, buildSshArgs(target, remoteCmd), {
     timeout: timeoutMs,
     maxBuffer,
+    windowsHide: true,
   });
   return {
     stdout: String(stdout),

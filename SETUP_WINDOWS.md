@@ -2,12 +2,12 @@
 
 Arsitektur aplikasi:
 - **Frontend, Backend Express, dan Database SQLite (`data/edge-vision.db`)** berjalan **native di Windows** (memakai Node.js Windows, mis. `nvm4w`).
+- **Koneksi SSH ke Milk-V Duo S** dijalankan **langsung dari Windows** memakai **Windows OpenSSH Client** (`ssh.exe` + `%USERPROFILE%\.ssh\id_ed25519`).
 - **WSL2 (`Ubuntu-22.04` / distro pilihan)** hanya di-*spawn* oleh backend Windows saat membutuhkan:
   - Folder & file di WSL2 (`~/milkv-duo-sdk`, `~/milkv-host-tools`, `~/tpu_env`, **TDL SDK**).
   - Eksekusi `model_tool --info` atau pembacaan `*_tpu.mlir`.
-  - Koneksi **ED25519 SSH** ke Milk-V Duo S menggunakan `~/.ssh/id_ed25519` di WSL2.
 
-> Node.js **tidak** perlu dipasang di dalam WSL2.
+> Node.js dan SSH key **tidak** perlu dipasang di dalam WSL2.
 
 ## Cara Menjalankan
 
@@ -16,10 +16,10 @@ Arsitektur aplikasi:
    .\install.ps1
    ```
 2. Tahapan pengecekan otomatis:
-   - **Langkah 1:** Memeriksa `Node.js >= 20` & `npm` di **Windows**.
-   - **Langkah 2:** Memeriksa **WSL2** dan hanya tool Linux yang dibutuhkan bridge (`ssh`, `base64`, `curl`, `python3`).
+   - **Langkah 1:** Memeriksa `Node.js >= 20`, `npm`, dan **Windows OpenSSH Client (`ssh.exe`)**.
+   - **Langkah 2:** Memeriksa **WSL2** dan hanya tool Linux yang dibutuhkan bridge (`base64`, `curl`, `python3`).
    - **Langkah 3:** Memeriksa `~/milkv-duo-sdk`, `~/milkv-host-tools`, `~/tpu_env`, `model_tool`, dan deteksi **TDL SDK** di WSL2. Jika belum ditemukan, bisa **`[I]` Input path lain** atau **`[S]` Skip**.
-   - **Langkah 4:** Opsional menguji koneksi **passwordless ED25519 SSH** ke Milk-V Duo S lewat WSL2 (bisa di-skip).
+   - **Langkah 4:** Opsional menguji koneksi **passwordless ED25519 SSH** ke Milk-V Duo S langsung dari Windows (`%USERPROFILE%\.ssh\id_ed25519`, bisa di-skip).
    - **Langkah 5:** Menulis `.env` (termasuk `WSL_DISTRO`), menjalankan `npm install`, `npm run lint`, dan `npm run build` **native di Windows**, serta membuat **`start-edge-vision.bat`**.
    - **Langkah 6:** Ringkasan dan opsi langsung menjalankan server di `http://localhost:3000`.
 

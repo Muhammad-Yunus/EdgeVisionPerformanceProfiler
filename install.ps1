@@ -161,6 +161,16 @@ $npmVer = (& npm -v 2>&1 | Out-String).Trim()
 Write-Ok "Windows npm $npmVer ($($winNpm.Source))"
 Add-Summary "Windows npm" "OK" $npmVer
 
+$winSsh = Get-Command ssh.exe -ErrorAction SilentlyContinue
+if ($winSsh) {
+    Write-Ok "Windows OpenSSH Client ($($winSsh.Source))"
+    Add-Summary "Windows OpenSSH" "OK" "ssh.exe tersedia"
+} else {
+    Write-Warn "Windows OpenSSH Client (ssh.exe) belum ditemukan."
+    Write-Info "Aktifkan lewat Settings -> Apps -> Optional Features -> OpenSSH Client."
+    Add-Summary "Windows OpenSSH" "WARN" "Belum terpasang"
+}
+
 # ==============================================================================
 # STEP 2: Check WSL2 & WSL2 tools only (NO Node.js required inside WSL2!)
 # ==============================================================================
@@ -241,7 +251,6 @@ if (-not $wslExe) {
 $missingApt = @()
 if ($WslAvailable) {
     $toolChecks = @(
-        @{ Cmd = "ssh";     Pkg = "openssh-client"; Label = "OpenSSH client (ssh)" },
         @{ Cmd = "base64";  Pkg = "coreutils";      Label = "base64 (bridge loader)" },
         @{ Cmd = "curl";    Pkg = "curl";           Label = "curl" },
         @{ Cmd = "python3"; Pkg = "python3";        Label = "python3 (untuk model_tool.py)" }
@@ -355,7 +364,7 @@ if ($WslAvailable) {
         Add-Summary "model_tool" "SKIP" "Tidak terdeteksi"
     }
 
-    $tdlCheck = Invoke-WslCmd -TargetDistro $SelectedDistro -Command "TDL=`$(find $qSdk $qTools -maxdepth 3 -type d -iname '*tdl*' 2>/dev/null | head -n 1 || true); echo `"__EV__`$TDL`"" -PassThru
+    $tdlCheck = Invoke-WslCmd -TargetDistro $SelectedDistro -Command "TDL=`$(find $qSdk $qTools -maxdepth 3 -type d \( -iname 'tdl_sdk' -o -iname '*tdl-sdk*' -o -iname '*tdl_sdk*' -o -iname 'cvi_tdl*' \) 2>/dev/null | head -n 1 || true); echo `"__EV__`$TDL`"" -PassThru
     $tdlFound = Get-EvMarker $tdlCheck.Output
     if ($tdlFound) {
         Write-Ok "TDL SDK terdeteksi: $tdlFound"
@@ -368,19 +377,22 @@ if ($WslAvailable) {
 }
 
 # ==============================================================================
-# STEP 4: Check Milk-V Duo S target board via WSL2 SSH
+# STEP 4: Check Milk-V Duo S target board via native Windows OpenSSH
 # ==============================================================================
-Write-Step "4/6" "Memeriksa koneksi target board Milk-V Duo S (via WSL2 SSH)..."
+Write-Step "4/6" "Memeriksa koneksi target board Milk-V Duo S (via Windows SSH)..."
 
 $BoardHost = "192.168.42.1"
 $BoardUser = "root"
 $BoardPort = "22"
 
-if ($SkipBoardCheck -or -not $WslAvailable) {
-    Write-Info "Pengecekan board dilewati."
+if ($SkipBoardCheck) {
+    Write-Info "Pengecekan board dilewati (-SkipBoardCheck)."
     Add-Summary "Target Board SSH" "SKIP" "Dilewati"
+} elseif (-not $winSsh) {
+    Write-Warn "Windows ssh.exe tidak tersedia - pengecekan board dilewati."
+    Add-Summary "Target Board SSH" "SKIP" "ssh.exe tidak ditemukan"
 } else {
-    $doBoard = Read-YesNo "Periksa koneksi SSH ke target board Milk-V Duo S sekarang?" $true
+    $doBoard = Read-YesNo "Periksa koneksi SSH ke target board Milk-V Duo S dari Windows sekarang?" $true
     if (-not $doBoard) {
         Write-Info "Pengecekan board dilewati. Anda bisa menambah & tes board kapan saja dari UI."
         Add-Summary "Target Board SSH" "SKIP" "Dilewati oleh user"
@@ -398,28 +410,42 @@ if ($SkipBoardCheck -or -not $WslAvailable) {
             Write-Warn "Format host/user SSH tidak valid - melewati uji koneksi."
             Add-Summary "Target Board SSH" "SKIP" "Input tidak valid"
         } else {
-            $keyChk = Invoke-WslCmd -TargetDistro $SelectedDistro -Command 'test -f "$HOME/.ssh/id_ed25519.pub" && echo __EV__OK || echo __EV__MISSING' -PassThru
-            if ((Get-EvMarker $keyChk.Output) -ne "OK") {
-                Write-Warn "SSH key ED25519 belum ditemukan di WSL2 (~/.ssh/id_ed25519)."
-                if (Read-YesNo "Buat SSH key ED25519 baru di WSL2?" $false) {
-                    Invoke-WslCmd -TargetDistro $SelectedDistro -Command 'mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh" && ssh-keygen -t ed25519 -f "$HOME/.ssh/id_ed25519" -C "edge-vision-wsl2"' | Out-Null
+            $winSshDir = Join-Path $env:USERPROFILE ".ssh"
+            $edPub = Join-Path $winSshDir "id_ed25519.pub"
+            $rsaPub = Join-Path $winSshDir "id_rsa.pub"
+            $foundPub = if (Test-Path $edPub) { $edPub } elseif (Test-Path $rsaPub) { $rsaPub } else { "" }
+
+            if (-not $foundPub) {
+                Write-Warn "SSH key belum ditemukan di Windows ($edPub)."
+                if (Read-YesNo "Buat SSH key ED25519 baru di Windows ($winSshDir\id_ed25519)?" $false) {
+                    if (-not (Test-Path $winSshDir)) {
+                        New-Item -ItemType Directory -Path $winSshDir -Force | Out-Null
+                    }
+                    $keyFile = Join-Path $winSshDir "id_ed25519"
+                    & ssh-keygen.exe -t ed25519 -f $keyFile -C "edge-vision-windows"
+                    if (Test-Path $edPub) { $foundPub = $edPub }
                 }
             } else {
-                Write-Ok "SSH key ED25519 tersedia di WSL2 (~/.ssh/id_ed25519.pub)"
+                Write-Ok "SSH key Windows tersedia: $foundPub"
             }
 
-            $qTarget = ConvertTo-BashSingleQuote "$BoardUser@$BoardHost"
-            $qPort = ConvertTo-BashSingleQuote $BoardPort
-            Write-Info "Menguji passwordless SSH ke ${BoardUser}@${BoardHost}:${BoardPort} melalui WSL2..."
-            $sshRes = Invoke-WslCmd -TargetDistro $SelectedDistro -Command "ssh -o BatchMode=yes -o ConnectTimeout=4 -o StrictHostKeyChecking=accept-new -p $qPort -- $qTarget 'echo __EV__\$(uname -sr)'" -PassThru
-            $sshMarker = Get-EvMarker $sshRes.Output
-            if ($sshRes.ExitCode -eq 0 -and $sshMarker) {
-                Write-Ok "Terhubung ke Milk-V Duo S: $sshMarker"
-                Add-Summary "Target Board SSH" "OK" "${BoardUser}@${BoardHost}:${BoardPort} ($sshMarker)"
+            Write-Info "Menguji passwordless SSH dari Windows ke ${BoardUser}@${BoardHost}:${BoardPort}..."
+            $prevEapSsh = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            $sshOutRaw = & ssh.exe -o BatchMode=yes -o ConnectTimeout=4 -o StrictHostKeyChecking=accept-new -p $BoardPort -- "${BoardUser}@${BoardHost}" "uname -sr" 2>&1
+            $sshExit = $LASTEXITCODE
+            $ErrorActionPreference = $prevEapSsh
+            $sshOut = ($sshOutRaw | Out-String).Trim()
+
+            if ($sshExit -eq 0 -and $sshOut) {
+                Write-Ok "Terhubung langsung dari Windows ke Milk-V Duo S: $sshOut"
+                Add-Summary "Target Board SSH" "OK" "${BoardUser}@${BoardHost}:${BoardPort} ($sshOut)"
             } else {
-                Write-Warn "Belum bisa konek passwordless SSH ke ${BoardUser}@${BoardHost}:${BoardPort}."
-                Write-Info "Pastikan board terhubung (USB RNDIS / Ethernet) dan salin SSH key dari WSL2:"
-                Write-CLine "    wsl -d $SelectedDistro -- ssh-copy-id -p $BoardPort $BoardUser@$BoardHost" DarkYellow
+                Write-Warn "Belum bisa konek passwordless SSH dari Windows ke ${BoardUser}@${BoardHost}:${BoardPort}."
+                if ($foundPub) {
+                    Write-Info "Salin public key Windows ke board dengan perintah PowerShell ini:"
+                    Write-CLine "    type `"$foundPub`" | ssh -p $BoardPort ${BoardUser}@${BoardHost} `"mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys`"" DarkYellow
+                }
                 Add-Summary "Target Board SSH" "WARN" "Belum terhubung (bisa setup nanti)"
             }
         }
@@ -496,7 +522,7 @@ title Edge Vision - Performance Profiler (Windows + WSL2 Bridge)
 cd /d "%~dp0"
 set NODE_ENV=production
 echo Menjalankan Edge Vision Performance Profiler di Windows...
-echo Backend akan otomatis memanggil WSL2 ($SelectedDistro) untuk SDK/TPU/SSH.
+echo Backend akan otomatis memanggil WSL2 ($SelectedDistro) untuk SDK/TPU/TDL, dan Windows SSH untuk Milk-V Duo S.
 echo Buka browser di: http://localhost:3000
 echo Tekan Ctrl+C untuk berhenti.
 echo.
@@ -524,7 +550,7 @@ foreach ($row in $Summary) {
 
 Write-CLine ""
 Write-CLine "  Instalasi selesai! App berjalan NATIVE di Windows: http://localhost:3000" Green
-Write-CLine "  Backend otomatis spawn WSL2 ($SelectedDistro) untuk SDK, model_tool, dan SSH." Gray
+Write-CLine "  Backend memakai Windows OpenSSH untuk board, dan spawn WSL2 ($SelectedDistro) untuk SDK/model_tool." Gray
 Write-CLine "  Untuk menjalankan ulang kapan saja, cukup double-click: start-edge-vision.bat" Gray
 Write-CLine ""
 
