@@ -153,11 +153,40 @@ export async function runCaptureSession(opts: {
     for (const a of opts.extraArgs) args.push(shellSingleQuote(a));
   }
 
-  const envPrefix = opts.enablePmu ? 'TPU_ENABLE_PMU=1 ' : '';
-  const binCmd = `${envPrefix}${shellSingleQuote(opts.binaryPath)}${args.length ? ' ' + args.join(' ') : ''}`;
+  const binDir = opts.binaryPath.includes('/')
+    ? opts.binaryPath.slice(0, opts.binaryPath.lastIndexOf('/')) || '/'
+    : '.';
+  const libCandidates = Array.from(
+    new Set([
+      binDir,
+      `${binDir === '/' ? '' : binDir}/lib`,
+      `${binDir === '/' ? '' : binDir}/libs`,
+      '/mnt/data/lib',
+      '/mnt/system/lib',
+      '/mnt/system/usr/lib',
+      '/usr/local/lib',
+      '/usr/lib',
+      '/lib',
+    ])
+  );
+
+  // Non-interactive SSH skips /etc/profile; construct LD_LIBRARY_PATH with existing Milk-V SDK/MMF dirs
+  const envSetup = [
+    'EV_LD=""',
+    ...libCandidates.map(
+      (d) => `[ -d ${shellSingleQuote(d)} ] && EV_LD="\${EV_LD:+$EV_LD:}"${shellSingleQuote(d)}`
+    ),
+    'if [ -n "${LD_LIBRARY_PATH:-}" ]; then EV_LD="${EV_LD:+$EV_LD:}$LD_LIBRARY_PATH"; fi',
+    'export LD_LIBRARY_PATH="$EV_LD"',
+    ...(opts.enablePmu ? ['export TPU_ENABLE_PMU=1'] : []),
+    `cd ${shellSingleQuote(binDir)} 2>/dev/null || true`,
+  ].join('; ');
+
+  const binCmd = `${shellSingleQuote(opts.binaryPath)}${args.length ? ' ' + args.join(' ') : ''}`;
 
   // Capture real monotonic wall-clock timing around the target binary invocation + real kernel telemetry
   const remoteCmd = [
+    envSetup,
     'T_START=$(date +%s%N 2>/dev/null || echo 0)',
     `${binCmd}`,
     'EXIT_CODE=$?',
