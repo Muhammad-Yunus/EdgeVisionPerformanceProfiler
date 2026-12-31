@@ -547,6 +547,7 @@ app.post('/api/capture', async (req, res) => {
       cvimodelPath: parsed.data.cvimodelPath || undefined,
       extraArgs: parsed.data.extraArgs,
       enablePmu: parsed.data.enablePmu,
+      timeoutSec: parsed.data.timeoutSec,
     });
 
     const durationTag =

@@ -59,6 +59,7 @@ export const captureSchema = z.object({
   cvimodelPath: safePathSchema.optional().or(z.literal('')),
   extraArgs: z.array(z.string().trim().max(120).refine((v) => !/[;&|`$<>]/.test(v), 'Unsafe argument')).max(16).optional(),
   enablePmu: z.boolean().default(true),
+  timeoutSec: z.number().int().min(5).max(180).optional(),
   label: z.string().trim().max(80).optional(),
 });
 

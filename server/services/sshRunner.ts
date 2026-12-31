@@ -141,6 +141,7 @@ export async function runCaptureSession(opts: {
   cvimodelPath?: string;
   extraArgs?: string[];
   enablePmu: boolean;
+  timeoutSec?: number;
 }): Promise<CaptureOutput> {
   const probe = await testSshConnection(opts.target);
   if (!probe.reachable) {
@@ -182,19 +183,22 @@ export async function runCaptureSession(opts: {
     `cd ${shellSingleQuote(binDir)} 2>/dev/null || true`,
   ].join('; ');
 
-  const remoteTimeoutSec = 30;
+  const remoteTimeoutSec = Math.max(5, Math.min(180, Math.round(opts.timeoutSec ?? 30)));
   const binCmd = `${shellSingleQuote(opts.binaryPath)}${args.length ? ' ' + args.join(' ') : ''}`;
 
   // Capture real monotonic wall-clock timing around the target binary invocation + real kernel telemetry.
+  // Use stdbuf -oL -eL when installed so musl/glibc pipes flush each PMU line instead of 4KB block-buffering.
   // Wrap in a BusyBox-safe timeout so continuous vision loops or stalled binaries terminate cleanly
   // on the board instead of hanging SSH and leaving orphan processes holding camera/TPU/ION resources.
   const remoteCmd = [
     envSetup,
     'BIN_PID=""',
     'EV_TIMED_OUT=0',
+    'EV_RUN=""',
+    'command -v stdbuf >/dev/null 2>&1 && EV_RUN="stdbuf -oL -eL"',
     `trap 'if [ -n "$BIN_PID" ]; then kill -INT "$BIN_PID" 2>/dev/null || true; sleep 1; kill -KILL "$BIN_PID" 2>/dev/null || true; fi' HUP INT TERM`,
     'T_START=$(date +%s%N 2>/dev/null || echo 0)',
-    `if command -v timeout >/dev/null 2>&1 && timeout -s INT 1 true >/dev/null 2>&1; then timeout -s INT ${remoteTimeoutSec} ${binCmd}; EXIT_CODE=$?; if [ "$EXIT_CODE" -eq 124 ] || [ "$EXIT_CODE" -eq 137 ] || [ "$EXIT_CODE" -eq 143 ]; then EV_TIMED_OUT=1; fi; else ${binCmd} & BIN_PID=$!; ELAPSED=0; while [ "$ELAPSED" -lt ${remoteTimeoutSec} ]; do kill -0 "$BIN_PID" 2>/dev/null || break; sleep 1; ELAPSED=$((ELAPSED + 1)); done; if kill -0 "$BIN_PID" 2>/dev/null; then EV_TIMED_OUT=1; kill -INT "$BIN_PID" 2>/dev/null || true; sleep 1; kill -TERM "$BIN_PID" 2>/dev/null || true; sleep 1; kill -KILL "$BIN_PID" 2>/dev/null || true; fi; wait "$BIN_PID" 2>/dev/null; EXIT_CODE=$?; BIN_PID=""; fi`,
+    `if command -v timeout >/dev/null 2>&1 && timeout -s INT 1 true >/dev/null 2>&1; then timeout -s INT ${remoteTimeoutSec} $EV_RUN ${binCmd}; EXIT_CODE=$?; if [ "$EXIT_CODE" -eq 124 ] || [ "$EXIT_CODE" -eq 137 ] || [ "$EXIT_CODE" -eq 143 ]; then EV_TIMED_OUT=1; fi; else $EV_RUN ${binCmd} & BIN_PID=$!; ELAPSED=0; while [ "$ELAPSED" -lt ${remoteTimeoutSec} ]; do kill -0 "$BIN_PID" 2>/dev/null || break; sleep 1; ELAPSED=$((ELAPSED + 1)); done; if kill -0 "$BIN_PID" 2>/dev/null; then EV_TIMED_OUT=1; kill -INT "$BIN_PID" 2>/dev/null || true; sleep 1; kill -TERM "$BIN_PID" 2>/dev/null || true; sleep 1; kill -KILL "$BIN_PID" 2>/dev/null || true; fi; wait "$BIN_PID" 2>/dev/null; EXIT_CODE=$?; BIN_PID=""; fi`,
     'T_END=$(date +%s%N 2>/dev/null || echo 0)',
     'echo "===EV_META==="',
     'echo "exit_code=$EXIT_CODE"',
@@ -264,17 +268,20 @@ export async function runCaptureSession(opts: {
   const stoppedAfterWindow = meta.timedOut === 1;
 
   if (stoppedAfterWindow && !hasRealCaptureData) {
-    const errTail = stderr.trim().split('\n').filter(Boolean).slice(-5).join(' | ');
-    const outTail = sections.beforeMeta.trim().split('\n').filter(Boolean).slice(-5).join(' | ');
-    const details = [errTail, outTail].filter(Boolean).join(' || ');
+    const errTail = stderr.trim().split('\n').filter(Boolean).slice(-15).join('\n');
+    const outTail = sections.beforeMeta.trim().split('\n').filter(Boolean).slice(-15).join('\n');
+    const detailBlocks = [
+      errTail ? `[stderr]\n${errTail}` : '',
+      outTail ? `[stdout]\n${outTail}` : '',
+    ].filter(Boolean).join('\n\n');
     throw new Error(
-      `Remote binary did not exit within ${remoteTimeoutSec}s and emitted no PMU or [EV_TRACE] telemetry. If it runs a continuous loop, pass a frame limit in Extra CLI Args (e.g. --frames 100) or check if it stalled on hardware.${details ? `\nLast output: ${details}` : ''}`
+      `Remote binary did not exit within ${remoteTimeoutSec}s and emitted no PMU or [EV_TRACE] telemetry.\nNote: If a previous run was killed with SIGKILL (kill -9), MMF/VENC may hang at init until board reboot, or stdout may be block-buffered without fflush(stdout).\n${detailBlocks ? `\n${detailBlocks}` : ''}`
     );
   }
   if (!stoppedAfterWindow && meta.exitCode !== null && meta.exitCode !== 0) {
-    const errPreview = (stderr.trim() || sections.beforeMeta.trim()).split('\n').slice(-5).join(' | ');
+    const errPreview = (stderr.trim() || sections.beforeMeta.trim()).split('\n').filter(Boolean).slice(-15).join('\n');
     throw new Error(
-      `Remote binary exited with code ${meta.exitCode}${errPreview ? `: ${errPreview}` : ''}`
+      `Remote binary exited with code ${meta.exitCode}${errPreview ? `:\n${errPreview}` : ''}`
     );
   }
 

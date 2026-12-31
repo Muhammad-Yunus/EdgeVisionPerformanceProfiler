@@ -33,6 +33,7 @@ export function CaptureModal({
   const [extraArgsText, setExtraArgsText] = useState('');
   const [label, setLabel] = useState('');
   const [enablePmu, setEnablePmu] = useState(true);
+  const [timeoutSec, setTimeoutSec] = useState(30);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedError, setCopiedError] = useState(false);
@@ -74,6 +75,7 @@ export function CaptureModal({
         cvimodelPath: cvimodelPath.trim() || undefined,
         extraArgs: extraArgs.length > 0 ? extraArgs : undefined,
         enablePmu,
+        timeoutSec: Math.max(5, Math.min(180, Math.round(timeoutSec || 30))),
         label: label.trim() || undefined,
       });
       if (res.session) {
@@ -227,17 +229,31 @@ export function CaptureModal({
             </label>
           </div>
 
-          <label className="flex items-center gap-2 cursor-pointer pt-1 text-[12px] text-[#2F312D]">
-            <input
-              type="checkbox"
-              checked={enablePmu}
-              onChange={(e) => setEnablePmu(e.target.checked)}
-              className="accent-[#6E7F18]"
-            />
-            <span>
-              Export <code className="font-mono">TPU_ENABLE_PMU=1</code> when executing binary
-            </span>
-          </label>
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <label className="flex items-center gap-2 cursor-pointer text-[12px] text-[#2F312D]">
+              <input
+                type="checkbox"
+                checked={enablePmu}
+                onChange={(e) => setEnablePmu(e.target.checked)}
+                className="accent-[#6E7F18]"
+              />
+              <span>
+                Export <code className="font-mono">TPU_ENABLE_PMU=1</code>
+              </span>
+            </label>
+
+            <label className="flex items-center gap-2 text-[12px] text-[#2F312D]">
+              <span className="font-medium">Capture Window (s)</span>
+              <input
+                type="number"
+                min={5}
+                max={180}
+                value={timeoutSec}
+                onChange={(e) => setTimeoutSec(Number(e.target.value))}
+                className="w-18 px-2 py-1 rounded-lg bg-[#F7F6F1] border border-[#C6C5BD] font-mono text-[12px] text-[#1E201D] text-right tabular-nums"
+              />
+            </label>
+          </div>
 
           {error && (
             <div

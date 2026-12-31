@@ -70,6 +70,7 @@ export const api = {
     cvimodelPath?: string;
     extraArgs?: string[];
     enablePmu: boolean;
+    timeoutSec?: number;
     label?: string;
   }) =>
     jsonRequest<{ session: TraceSessionDetail; mode: 'live-ssh' }>('/api/capture', {
